@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/hasirciogluhq/xl-cmd/compare/v0.1.1...v0.1.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* the bash line that loads the completion works in Bash 3.2 of macOS ([#7](https://github.com/hasirciogluhq/xl-cmd/issues/7)) ([c4e2642](https://github.com/hasirciogluhq/xl-cmd/commit/c4e2642212fd15542f0bbec0fdab28fee0ef75b7))
+
 ## [0.1.1](https://github.com/hasirciogluhq/xl-cmd/compare/v0.1.0...v0.1.1) (2026-12-25)
 
 
