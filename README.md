@@ -89,6 +89,38 @@ Both return the option, so the rest is chained on:
 A handler reads them by name from the `Context`: `flag`, `count`, `has`, `get`, `all`, `int`, `float`, `bool`, `duration`
 (milliseconds), `size` (bytes), `pairs`, `source`, and `uses`, every use in the order it was written.
 
+## Options as a class
+
+`@cli` on a class makes the calls from its fields, and reads them back with their types:
+
+```xlang
+from "github.com/hasirciogluhq/xl-cmd" import Cmd, Context, cli
+
+@cli
+class Fetch {
+    @arg("<url>...", "What to fetch")
+    urls: Vec<String>
+    @option("-n, --retries <n>", "How often", value = 3, range = "0|9")
+    retries: i32
+    @option("-o, --output <file>", "Where to", file)
+    output: Option<String>
+    @option("--port <p>", "The port", int)
+    port: Option<i64>
+}
+
+fn fetch(ctx: *Context) -> i32 {
+    local args = Fetch()
+    args.read(ctx)
+    ...
+}
+
+Fetch().define(app.command("fetch", "Fetch pages").run(fetch))
+```
+
+After the spec and the help come the calls of the table above: a bare word for a call without arguments (`global`,
+`required`, `duration`), `name = value` for one with (`env = "PORT"`, `choices = "a|b"`), and `value = 3` for the default.
+A number field is checked as a number by itself; an `Option` of a number names it with `int` or `float`.
+
 ## Commands
 
 `cmd.command(name, about)` adds a subcommand and returns it, to any depth. `run(f)` sets its handler, `before(f)` and
@@ -143,6 +175,7 @@ source <(greet completion bash)
 | `src/arg.xl` | options, arguments and their specs |
 | `src/cmd.xl` | commands |
 | `src/context.xl` | what a handler gets |
+| `src/derive.xl` | `@cli`, options as the fields of a class |
 | `src/parse.xl` | reading the command line |
 | `src/value.xl` | the value types |
 | `src/check.xl` | mistakes in a definition |

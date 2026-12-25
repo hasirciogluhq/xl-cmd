@@ -1,0 +1,188 @@
+// `@cli`: the options and arguments of a command as the fields of a class.
+//
+//   @cli
+//   class Greet {
+//       @arg("<name>", "Who to greet")
+//       name: String
+//       @option("-n, --times <n>", "How often", value = 1, range = "1|10")
+//       times: i64
+//       @option("-l, --loud", "Shout")
+//       loud: bool
+//   }
+//
+//   fn greet(ctx: *Context) -> i32 {
+//       local args = Greet()
+//       args.read(ctx)
+//       ...
+//   }
+//
+//   Greet().define(app.command("hello", "Say hello").run(greet))
+//
+// It writes two methods: `define(cmd)` makes the `option` and `arg` calls, and `read(ctx)` fills the fields. The field's
+// type picks the value type: `bool` is a switch (a counted one with an integer), integers and floats are checked, `String`
+// is text, `Vec<String>` every value of a repeated one, and an `Option` is None without a value. An `Option<String>` needs
+// nothing more; an `Option<i64>` says `int` and an `Option<f64>` says `float`, since xlc rc.19 describes both to an
+// attribute as `Option`, without the type inside. A forgotten word is a type error, never a wrong value.
+//
+// After the spec and the help an attribute takes the calls of `Arg` in short: a bare name is a call without arguments
+// (`global`, `required`, `duration`, `file`, `count`), `name = value` one with a text (`env = "HOME"`, `choices = "a|b"`),
+// `value = 1` is the default (`default` is a keyword of xlang), and `range = "1|10"` is `range(1, 10)`.
+from "std" import String, Vec
+from "std/meta" import Decl, DeclAttr, DeclField, Source, parseDecl
+
+fn whole(ty: *String) -> bool {
+    for t in ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"] {
+        if ty.equals(*t) { return true }
+    }
+    return false
+}
+
+fn real(ty: *String) -> bool {
+    return ty.equals("f64") || ty.equals("f32")
+}
+
+/// The type inside an `Option`, or the type itself. Without the type arguments it is what the words of `a` say.
+fn inner(ty: *String, a: *DeclAttr) -> String {
+    if ty.startsWith("Option<") { return ty.slice(7, ty.length() - 8) }
+    if !ty.equals("Option") { return ty.clone() }
+    for w in a.args {
+        if w.equals("int") || w.equals("count") || w.equals("duration") || w.equals("size") { return String("i64") }
+        if w.equals("float") { return String("f64") }
+    }
+    return String("String")
+}
+
+/// The `@option` or `@arg` of a field, nil when it has none.
+fn spec(f: *DeclField) -> *DeclAttr {
+    for a in f.attrs {
+        if (a.name.equals("option") || a.name.equals("arg")) && !a.args.isEmpty() { return a }
+    }
+    return nil
+}
+
+/// `fallback`, or the getter a bare word of the attribute asks for.
+fn getter(a: *DeclAttr, fallback: str) -> str {
+    for w in a.args {
+        if w.equals("count") { return "count" }
+        if w.equals("duration") { return "duration" }
+        if w.equals("size") { return "size" }
+        if w.equals("int") { return "int" }
+        if w.equals("float") { return "float" }
+    }
+    return fallback
+}
+
+/// The chained calls for the words after the spec and the help.
+fn calls(out: *Source, a: *DeclAttr) {
+    for w, i in a.args {
+        if i < 2 { continue }
+        out.put(".")
+        local eq = w.find("=")
+        if eq < 0 {
+            out.putString(w)
+            out.put("()")
+            continue
+        }
+        local key = w.slice(0, eq as usize)
+        local value = w.slice(eq as usize + 1, w.length() - eq as usize - 1)
+        out.put(key.equals("value") ? "default" : key.asStr())
+        out.put("(")
+        if key.equals("range") {
+            out.putString(&value.replace("|", ", "))
+        } else {
+            out.quoted(&value)
+        }
+        out.put(")")
+    }
+}
+
+/// The key `Context` knows the option by: its first long name, else its first name; an argument's name.
+fn keyOf(text: *String) -> String {
+    local at = text.find("--")
+    local from2: usize = at >= 0 ? at as usize + 2 : 1
+    if at >= 0 && text.slice(from2, text.length() - from2).startsWith("[no-]") { from2 += 5 }
+    local end = from2
+    while end < text.length() {
+        local c = text.at(end)
+        if c == b' ' || c == b',' || c == b'<' || c == b'[' || c == b'=' || c == b'>' || c == b']' || (at < 0 && c == b'.') { break }
+        end++
+    }
+    return text.slice(from2, end - from2)
+}
+
+@attribute export fn cli(decl: str) -> str {
+    local d = parseDecl(decl)
+    local out = Source()
+    if !d.kind.equals("class") { return out.finish() }
+    out.put("impl ")
+    out.putString(&d.name)
+    out.put(" {\n    /// Adds the options and arguments of this class to `cmd` and returns it.\n    fn define<C>(self: *")
+    out.putString(&d.name)
+    out.put(", cmd: *C) -> *C {\n")
+    out.depth = 2
+    for f in d.fields {
+        local a = spec(f)
+        if a == nil { continue }
+        out.indent()
+        out.put(a.name.equals("arg") ? "cmd.arg(" : "cmd.option(")
+        out.quoted(a.args.get(0))
+        out.put(", ")
+        if a.args.length() > 1 { out.quoted(a.args.get(1)) } else { out.put("\"\"") }
+        out.put(")")
+        local ty = inner(&f.ty, a)
+        if getter(a, "").len == 0 {
+            if whole(&ty) { out.put(".int()") }
+            if real(&ty) { out.put(".float()") }
+        }
+        calls(&out, a)
+        out.put("\n")
+    }
+    out.line("return cmd")
+    out.depth = 1
+    out.line("}")
+    out.put("\n    /// Fills the fields from the command line.\n    fn read<X>(self: *")
+    out.putString(&d.name)
+    out.put(", ctx: *X) {\n")
+    out.depth = 2
+    for f in d.fields {
+        local a = spec(f)
+        if a == nil { continue }
+        local key = keyOf(a.args.get(0))
+        local ty = inner(&f.ty, a)
+        local optional = f.ty.startsWith("Option")
+        out.indent()
+        out.put("self.")
+        out.putString(&f.name)
+        out.put(" = ")
+        if optional {
+            out.put("ctx.has(")
+            out.quoted(&key)
+            out.put(") ? Option.Some(")
+        }
+        out.put("ctx.")
+        if whole(&ty) {
+            out.put(getter(a, "int"))
+        } else if real(&ty) {
+            out.put("float")
+        } else if ty.equals("bool") {
+            out.put("flag")
+        } else if ty.startsWith("Vec") {
+            out.put("all")
+        } else {
+            out.put("get")
+        }
+        out.put("(")
+        out.quoted(&key)
+        out.put(")")
+        if (whole(&ty) && !ty.equals("i64")) || ty.equals("f32") {
+            out.put(" as ")
+            out.putString(&ty)
+        }
+        if optional { out.put(") : Option.None") }
+        out.put("\n")
+    }
+    out.depth = 1
+    out.line("}")
+    out.put("}\n")
+    return out.finish()
+}
