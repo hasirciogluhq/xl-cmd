@@ -1,26 +1,20 @@
 #!/usr/bin/env bash
-# Builds and runs every test/*.test.xl, builds the examples, checks a few of their command lines as real processes, and tries
-# the completion scripts in the shells that are installed (test/shells.sh).
-#   test/run.sh [xlc] [stdlib dir]        (defaults: $XLC, else `xlc` on PATH; $XLANG_STD)
+# Runs the unit tests, builds the examples, checks a few of their command lines as real processes, and tries the completion
+# scripts in the shells that are installed (test/shells.sh).
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
-# Git Bash on Windows: xlc is a Windows program and needs `D:/a/...`, not `/d/a/...`.
+# Git Bash on Windows: the programs are Windows programs and need `D:/a/...`, not `/d/a/...`.
 command -v cygpath >/dev/null 2>&1 && root=$(cygpath -m "$root")
-xlc=${1:-${XLC:-xlc}}
-std=${2:-${XLANG_STD:?the stdlib directory: test/run.sh <xlc> <std> or XLANG_STD}}
+cd "$root" || exit 1
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 exe=; case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) exe=.exe ;; esac
 pass=0; fail=0
 ok() { echo "ok   [$1]"; pass=$((pass + 1)); }
 bad() { echo "FAIL [$1]"; [ -n "${2:-}" ] && echo "$2"; fail=$((fail + 1)); }
-build() { "$xlc" "$1" -M "std=$std" --import std -DfeatureDefaultAllocator=true -o "$2" 2>"$work/err" || { bad "$1" "$(cat "$work/err")"; return 1; }; }
+build() { xl build "$1" -o "$2" 2>"$work/err" || { bad "$1" "$(cat "$work/err")"; return 1; }; }
 
-for src in "$root"/test/*.test.xl; do
-  name=$(basename "$src" .test.xl)
-  build "$src" "$work/$name$exe" || continue
-  if out=$("$work/$name$exe" 2>&1); then ok "$name"; else bad "$name" "$out"; fi
-done
+if xl test; then ok "xl test"; else bad "xl test"; fi
 
 mkdir "$work/bin"
 for src in "$root"/examples/*.xl; do
