@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/hasirciogluhq/xl-cmd/compare/v0.1.0...v0.1.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* zsh offers files of an option with a single extension ([cb2b5ac](https://github.com/hasirciogluhq/xl-cmd/commit/cb2b5ac07a84e2d7460b9389bdf6f480788d6641))
+
 ## 0.1.0 (2026-12-25)
 
 
