@@ -1,0 +1,9 @@
+// xl-cmd: command-line programs. Commands, options and arguments are written as the help shows them; help, errors with
+// suggestions, shell completion and a machine-readable description of the whole program come from the same definition.
+export { Cmd, Rule } from "cmd"
+export { Arg, Type } from "arg"
+export { Context, Source, Use, Pair } from "context"
+export { Completion } from "completion"
+export { Problem, Exit } from "problem"
+export { Captured } from "run"
+export { parseDuration, parseSize } from "value"

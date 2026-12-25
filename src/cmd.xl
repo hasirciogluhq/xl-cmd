@@ -1,0 +1,325 @@
+// A command: its options, arguments, subcommands and handler. A program is one `Cmd` with a tree of them under it.
+// The tree is built once with chained calls and owns everything in it; the pointers the builders return stay valid as
+// long as the root lives.
+from "std" import String, Vec, Option, format
+from "arg" import Arg, Builtin, Takes, has
+from "context" import Context
+from "problem" import misuse
+from "run" import runMain, runArgs, runCaptured, Captured
+
+export class Example {
+    line: String
+    help: String
+
+    fn init(self, line: str, help: str) {
+        self.line = String(line)
+        self.help = String(help)
+    }
+}
+
+/// A rule over several options: at most one, exactly one, at least one, or all of them or none.
+export enum Rule { AtMostOne, ExactlyOne, AtLeastOne, Together }
+
+export class RuleSet {
+    rule: Rule
+    names: Vec<String>
+
+    fn init(self, rule: Rule, names: str) {
+        self.rule = rule
+        self.names = String(names).split("|")
+    }
+}
+
+export class Cmd {
+    name: String
+    about: String
+    details: String
+    versionText: String
+    footer: String
+    heading: String
+    deprecation: String
+    aliases: Vec<String>
+    commands: Vec<*Cmd>
+    options: Vec<*Arg>
+    args: Vec<*Arg>
+    examples: Vec<Example>
+    rules: Vec<RuleSet>
+    parent: *Cmd
+    handler: fn(*Context) -> i32
+    beforeHook: fn(*Context) -> i32
+    afterHook: fn(*Context, i32) -> i32
+    otherHandler: fn(*Context) -> i32
+    configHook: fn(*Context, *String) -> Option<String>
+    hidden: bool
+    verbatim: bool
+    optionsStop: bool
+    abbreviated: bool
+    jsonOn: bool
+    atFiles: bool
+    multiCall: bool
+    prepared: bool
+    builtin: Builtin
+    // What running it does to the world, for whoever must decide whether to run it (schema.xl).
+    isReadOnly: bool
+    isDestructive: bool
+    isIdempotent: bool
+
+    fn init(self, name: str, about: str) {
+        self.name = String(name)
+        self.about = String(about)
+    }
+
+    fn drop(self) {
+        for c in self.commands { delete *c }
+        for o in self.options { delete *o }
+        for a in self.args { delete *a }
+    }
+
+    // ---- building
+
+    /// Adds an option; `spec` is written as in the help: `-o, --output <file>` (see arg.xl).
+    fn option(self, spec: str, help: str) -> *Arg {
+        local a := new Arg(spec, help, false)
+        self.options.push(a)
+        return a
+    }
+
+    /// Adds a positional argument: `<repo>`, `[dir]`, `<file>...`.
+    fn arg(self, spec: str, help: str) -> *Arg {
+        local a := new Arg(spec, help, true)
+        self.args.push(a)
+        return a
+    }
+
+    /// Adds a subcommand and returns it.
+    fn command(self, name: str, about: str) -> *Cmd {
+        local c := new Cmd(name, about)
+        c.parent = self
+        self.commands.push(c)
+        return c
+    }
+
+    /// The function that runs the command. Its result is the exit status.
+    fn run(self, f: fn(*Context) -> i32) -> *Cmd {
+        self.handler = f
+        return self
+    }
+
+    /// Runs before the handler of this command and of every command under it, the root's first. A result other than 0 ends the program.
+    fn before(self, f: fn(*Context) -> i32) -> *Cmd {
+        self.beforeHook = f
+        return self
+    }
+
+    /// Runs after the handler with its exit status and returns the final one; the root's runs last.
+    fn after(self, f: fn(*Context, i32) -> i32) -> *Cmd {
+        self.afterHook = f
+        return self
+    }
+
+    /// Takes subcommands that are not defined (`git foo` runs `git-foo`). The name and every word after it are `Context.words`.
+    fn other(self, f: fn(*Context) -> i32) -> *Cmd {
+        self.otherHandler = f
+        return self
+    }
+
+    /// Gives a value for an option key that neither the command line nor the environment has, such as one from a configuration file.
+    fn config(self, f: fn(*Context, *String) -> Option<String>) -> *Cmd {
+        self.configHook = f
+        return self
+    }
+
+    fn alias(self, name: str) -> *Cmd {
+        self.aliases.push(String(name))
+        return self
+    }
+
+    /// The version; on the root it adds `-V, --version`.
+    fn version(self, text: str) -> *Cmd {
+        self.versionText = String(text)
+        return self
+    }
+
+    /// More text, shown by `--help` but not by `-h`.
+    fn long(self, text: str) -> *Cmd {
+        self.details = String(text)
+        return self
+    }
+
+    /// Text at the end of the help.
+    fn epilog(self, text: str) -> *Cmd {
+        self.footer = String(text)
+        return self
+    }
+
+    fn example(self, line: str, help: str) -> *Cmd {
+        self.examples.push(Example(line, help))
+        return self
+    }
+
+    /// The heading of the help section the command is listed under in its parent.
+    fn group(self, heading: str) -> *Cmd {
+        self.heading = String(heading)
+        return self
+    }
+
+    fn hide(self) -> *Cmd {
+        self.hidden = true
+        return self
+    }
+
+    fn deprecated(self, note: str) -> *Cmd {
+        self.deprecation = String(note)
+        return self
+    }
+
+    /// At most one of the options may be given: `atMostOne("json|yaml")`.
+    fn atMostOne(self, names: str) -> *Cmd { return self.rule(Rule.AtMostOne, names) }
+    fn exactlyOne(self, names: str) -> *Cmd { return self.rule(Rule.ExactlyOne, names) }
+    fn atLeastOne(self, names: str) -> *Cmd { return self.rule(Rule.AtLeastOne, names) }
+    /// All of the options are given, or none.
+    fn together(self, names: str) -> *Cmd { return self.rule(Rule.Together, names) }
+
+    /// Changes nothing; safe to run to look around.
+    fn readOnly(self) -> *Cmd {
+        self.isReadOnly = true
+        return self
+    }
+
+    /// May destroy data.
+    fn destructive(self) -> *Cmd {
+        self.isDestructive = true
+        return self
+    }
+
+    /// Running it twice has the same effect as once.
+    fn idempotent(self) -> *Cmd {
+        self.isIdempotent = true
+        return self
+    }
+
+    /// Hands every word after the command to the handler as it is (`Context.words`), `--help` included.
+    fn raw(self) -> *Cmd {
+        self.verbatim = true
+        return self
+    }
+
+    /// Options end at the first argument, as in POSIX: `env -i cmd -x` gives `-x` to `cmd`.
+    fn optionsFirst(self) -> *Cmd {
+        self.optionsStop = true
+        return self
+    }
+
+    // ---- switches of the whole program, set on the root
+
+    /// Adds the global `--json`; `Context.json` tells the handlers, and errors are printed as JSON.
+    fn json(self) -> *Cmd {
+        self.jsonOn = true
+        return self
+    }
+
+    /// Accepts a long option by any unambiguous beginning (`--verb`).
+    fn abbreviations(self) -> *Cmd {
+        self.abbreviated = true
+        return self
+    }
+
+    /// Replaces an argument `@file` by the lines of the file, one argument each.
+    fn responseFiles(self) -> *Cmd {
+        self.atFiles = true
+        return self
+    }
+
+    /// Runs the subcommand the program file is named after, as busybox does through links.
+    fn multicall(self) -> *Cmd {
+        self.multiCall = true
+        return self
+    }
+
+    // ---- running
+
+    /// Runs the program on the arguments of `@entry fn main(argc: i32, argv: **u8)` and returns the exit status.
+    fn main(self, argc: i32, argv: **u8) -> i32 {
+        return runMain(self, argc, argv, nil)
+    }
+
+    /// The same, with a pointer the handlers read back as `ctx.state`.
+    fn main(self, argc: i32, argv: **u8, state: *void) -> i32 {
+        return runMain(self, argc, argv, state)
+    }
+
+    /// Runs the arguments `args` (without the program name).
+    fn exec(self, args: *Vec<String>, state: *void) -> i32 {
+        return runArgs(self, args, state)
+    }
+
+    /// Runs one command line, written as in a shell, and returns what it printed through the library: for tests.
+    fn capture(self, line: str) -> Captured {
+        return runCaptured(self, line, nil)
+    }
+
+    fn capture(self, line: str, state: *void) -> Captured {
+        return runCaptured(self, line, state)
+    }
+
+    // ---- used by the library
+
+    fn rule(self, r: Rule, names: str) -> *Cmd {
+        self.rules.push(RuleSet(r, names))
+        return self
+    }
+
+    fn root(self) -> *Cmd {
+        local c: *Cmd = self
+        while c.parent != nil { c = c.parent }
+        return c
+    }
+
+    /// `git remote add`.
+    fn path(self) -> String {
+        if self.parent == nil { return self.name.clone() }
+        return format("{} {}", &self.parent.path(), &self.name)
+    }
+
+    fn find(self, name: str) -> *Cmd {
+        for c in self.commands {
+            local cmd = *c
+            if cmd.name.equals(name) || has(&cmd.aliases, name) { return cmd }
+        }
+        return nil
+    }
+
+    /// True when a command that is shown in help is under this one.
+    fn hasCommands(self) -> bool {
+        for c in self.commands {
+            if !(*c).hidden { return true }
+        }
+        return false
+    }
+
+    /// The options that work on this command: its own first, then the global ones of the commands above it.
+    fn reachable(self) -> Vec<*Arg> {
+        local all = Vec<*Arg>()
+        for o in self.options { all.push(*o) }
+        local up = self.parent
+        while up != nil {
+            for o in up.options {
+                if (*o).inherited { all.push(*o) }
+            }
+            up = up.parent
+        }
+        return all
+    }
+
+    /// The options and arguments of this command and of the commands above it, the nearest first: what a handler can ask for.
+    fn known(self) -> Vec<*Arg> {
+        local all = Vec<*Arg>()
+        local c: *Cmd = self
+        while c != nil {
+            for a in c.args { all.push(*a) }
+            for o in c.options { all.push(*o) }
+            c = c.parent
+        }
+        return all
+    }
+}

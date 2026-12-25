@@ -1,0 +1,144 @@
+// The command surface of a container tool over a made-up engine: nested commands in groups, options that stop at the
+// image, key=value, sizes and durations, relations between options, confirmation, JSON results, fixed exit statuses, and
+// values completed from the engine's state.
+//
+//   docker run -it --rm -e A=1 -m 512m alpine sh -c 'echo hi'
+//   docker ps --json
+//   docker --schema | jq '.command.commands[].name'
+from "std" import String, Vec, format, JsonWriter
+from "../src" import Cmd, Context, Completion, Exit
+
+struct Container { id: str, name: str, image: str, up: bool }
+
+struct Engine { containers: []Container }
+
+fn find(engine: *Engine, name: *String) -> *Container {
+    for c in engine.containers {
+        if name.equals(c.name) || name.equals(c.id) { return c }
+    }
+    return nil
+}
+
+/// Tab after `docker rm` offers the containers with their images.
+fn containers(c: *Completion) {
+    for x in (c.ctx.state as *Engine).containers { c.add(x.name, x.image) }
+}
+
+fn ps(ctx: *Context) -> i32 {
+    local engine = ctx.state as *Engine
+    if ctx.json {
+        local w = JsonWriter()
+        w.beginArray()
+        for c in engine.containers {
+            if !c.up && !ctx.flag("all") { continue }
+            w.beginObject()
+            w.key("id")
+            w.valueString(c.id)
+            w.key("name")
+            w.valueString(c.name)
+            w.key("image")
+            w.valueString(c.image)
+            w.key("up")
+            w.valueBool(c.up)
+            w.endObject()
+        }
+        w.endArray()
+        ctx.println(&w.out)
+        return 0
+    }
+    if !ctx.flag("quiet") { ctx.println(format("{:<14}{:<10}{:<16}{}", "CONTAINER ID", "NAME", "IMAGE", "STATUS")) }
+    for c in engine.containers {
+        if !c.up && !ctx.flag("all") { continue }
+        if ctx.flag("quiet") { ctx.println(c.id) } else { ctx.println(format("{:<14}{:<10}{:<16}{}", c.id, c.name, c.image, c.up ? "Up" : "Exited")) }
+    }
+    return 0
+}
+
+fn run(ctx: *Context) -> i32 {
+    ctx.print(format("run {}", &ctx.get("image")))
+    for w in ctx.all("command") { ctx.print(format(" {}", w)) }
+    ctx.print("\n")
+    for e in ctx.pairs("env") { ctx.println(format("  env {} = {}", &e.key, &e.value)) }
+    if ctx.has("memory") { ctx.println(format("  memory {} bytes", ctx.size("memory"))) }
+    if ctx.flag("detach") { ctx.println("  in the background") }
+    return 0
+}
+
+fn rm(ctx: *Context) -> i32 {
+    local engine = ctx.state as *Engine
+    local names = ctx.all("container")
+    for n in names {
+        local c = find(engine, n)
+        if c == nil {
+            ctx.hint("`docker ps --all` lists every container")
+            return ctx.fail(Exit.NotFound, "no_such_container", format("no container `{}`", n))
+        }
+        if c.up && !ctx.flag("force") {
+            ctx.hint("stop it first, or pass --force")
+            return ctx.fail(Exit.Conflict, "container_running", format("the container `{}` is running", n))
+        }
+    }
+    if !ctx.confirm(format("Remove {} container(s)?", names.length()).asStr()) { return ctx.refused() }
+    for n in names { ctx.println(n) }
+    return 0
+}
+
+fn stop(ctx: *Context) -> i32 {
+    for n in ctx.all("container") { ctx.println(format("{} (after {} ms)", n, ctx.duration("time"))) }
+    return 0
+}
+
+fn build(ctx: *Context) -> i32 {
+    ctx.println(format("build {} -f {}", &ctx.get("context"), &ctx.get("file")))
+    for t in ctx.all("tag") { ctx.println(format("  tag {}", t)) }
+    return 0
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local list = [
+        Container { id: "3f1c9a", name: "web", image: "nginx:1.29", up: true },
+        Container { id: "b27d04", name: "db", image: "postgres:18", up: true },
+        Container { id: "90ee12", name: "old", image: "alpine:3.22", up: false }
+    ]
+    local engine = Engine { containers: list[..] }
+
+    local docker = Cmd("docker", "Build and run containers").version("29.0.0").json()
+    docker.option("-H, --host <url>", "The engine to talk to").env("DOCKER_HOST").default("unix:///var/run/docker.sock").global()
+    docker.option("--log-level <level>", "How much to log").choices("debug|info|warn|error").default("info").global()
+
+    local r = docker.command("run", "Create a container from an image and start it").group("Common commands").run(run)
+    r.option("-i, --interactive", "Keep standard input open")
+    r.option("-t, --tty", "Give the container a terminal")
+    r.option("-d, --detach", "Run in the background and print the id").conflicts("interactive")
+    r.option("--rm", "Remove the container when it stops")
+    r.option("--name <name>", "The container's name")
+    r.option("-e, --env <K=V>...", "Set an environment variable").pair()
+    r.option("-v, --volume <src:dst>...", "Mount a directory or a volume")
+    r.option("-p, --publish <host:container>...", "Publish a port")
+    r.option("-m, --memory <size>", "Memory limit").size().range(6291456, 1099511627776)
+    r.option("--pull <when>", "When to pull the image").choice("always", "even when the image is here").choice("missing", "only when it is not").choice("never", "fail when it is not").default("missing")
+    r.arg("<image>", "The image")
+    r.arg("[command]...", "The program and its arguments; options after the image belong to it").raw()
+    r.example("docker run -it --rm alpine sh", "A shell that leaves nothing behind")
+    r.example("docker run -d -p 8080:80 nginx", "A web server in the background")
+
+    local p = docker.command("ps", "List containers").group("Common commands").readOnly().run(ps)
+    p.option("-a, --all", "Show stopped containers too")
+    p.option("-q, --quiet", "Print only the ids")
+
+    local b = docker.command("build", "Build an image from a Dockerfile").group("Common commands").run(build)
+    b.option("-t, --tag <name>...", "A name for the image")
+    b.option("-f, --file <path>", "The Dockerfile").file("Dockerfile|dockerfile").default("Dockerfile")
+    b.arg("<context>", "The directory with the sources").dir()
+
+    local container = docker.command("container", "Manage containers").group("Management commands")
+    local d = container.command("rm", "Remove containers").alias("remove").destructive().run(rm)
+    d.option("-f, --force", "Remove running containers too")
+    d.option("-y, --yes", "Do not ask")
+    d.arg("<container>...", "Names or ids").complete(containers)
+
+    local s = container.command("stop", "Stop containers").idempotent().run(stop)
+    s.option("-t, --time <duration>", "How long to wait before killing it").duration().default("10s")
+    s.arg("<container>...", "Names or ids").complete(containers)
+    return docker.main(argc, argv, &engine as *void)
+}

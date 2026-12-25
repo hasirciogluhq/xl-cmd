@@ -1,0 +1,257 @@
+// What a handler gets: the values of the options and arguments, and the way back to the user (output, errors, questions).
+from "std" import String, Vec, Option, Box, print, eprint, format, toI64, toF64, files, stdin
+from "arg" import Arg, Type, Takes
+from "cmd" import Cmd
+from "problem" import Problem, Exit, misuse
+from "value" import parseDuration, parseSize, parseBool
+
+/// Where a value came from, the strongest first.
+export enum Source { None, CommandLine, Environment, Config, Default }
+
+/// The values one option or argument has.
+export class Match {
+    arg: *Arg
+    values: Vec<String>
+    count: i64
+    on: bool
+    source: Source
+
+    fn init(self, arg: *Arg) {
+        self.arg = arg
+    }
+}
+
+/// One use of an option or argument on the command line, for programs where the order matters (`find`, `ffmpeg`).
+export class Use {
+    key: String
+    value: String
+
+    fn init(self, key: String, value: String) {
+        self.key = key
+        self.value = value
+    }
+}
+
+export class Pair {
+    key: String
+    value: String
+
+    fn init(self, key: String, value: String) {
+        self.key = key
+        self.value = value
+    }
+}
+
+export class Context {
+    /// The command that runs; `cmd.root()` is the program.
+    cmd: *Cmd
+    /// The pointer given to `Cmd.main`.
+    state: *void
+    /// The positional words as typed. For a raw command and an undefined one (`Cmd.other`), every word.
+    words: Vec<String>
+    /// Every option and argument in the order it was given.
+    uses: Vec<Use>
+    /// True under `--json`.
+    json: bool
+    problem: Box<Problem>
+    nextHint: String
+    matches: Vec<Match>
+    captured: bool
+    out: String
+    err: String
+
+    fn init(self, cmd: *Cmd, state: *void) {
+        self.cmd = cmd
+        self.state = state
+    }
+
+    // ---- values; `name` is a long name, a short one or an argument's name, without dashes
+
+    /// True when a switch is on.
+    fn flag(self, name: str) -> bool {
+        local m = self.match(name)
+        return m != nil && m.on
+    }
+
+    /// How often a `count` switch was given.
+    fn count(self, name: str) -> i64 {
+        local m = self.match(name)
+        return m == nil ? 0 : m.count
+    }
+
+    /// True when there is a value, from anywhere, the default included.
+    fn has(self, name: str) -> bool {
+        local m = self.match(name)
+        return m != nil && (m.on || !m.values.isEmpty())
+    }
+
+    /// The value, the last one when there are several; empty when there is none.
+    fn get(self, name: str) -> String {
+        local m = self.match(name)
+        return m == nil || m.values.isEmpty() ? String() : m.values.last().clone()
+    }
+
+    /// Every value.
+    fn all(self, name: str) -> Vec<String> {
+        local m = self.match(name)
+        return m == nil ? Vec<String>() : m.values.clone()
+    }
+
+    /// The value of an `int`; 0 when there is none.
+    fn int(self, name: str) -> i64 {
+        local v: i64 = 0
+        self.convert(toI64(&self.get(name), &v), name, "int()")
+        return v
+    }
+
+    /// The value of a `float`; 0 when there is none.
+    fn float(self, name: str) -> f64 {
+        local v: f64 = 0.0
+        self.convert(toF64(&self.get(name), &v), name, "float()")
+        return v
+    }
+
+    /// The value of a `bool()` option; false when there is none.
+    fn bool(self, name: str) -> bool {
+        local v = parseBool(&self.get(name))
+        self.convert(v.isSome(), name, "bool()")
+        return v.unwrapOr(false)
+    }
+
+    /// The milliseconds of a `duration`; 0 when there is none.
+    fn duration(self, name: str) -> i64 {
+        local v = parseDuration(&self.get(name))
+        self.convert(v.isSome(), name, "duration()")
+        return v.unwrapOr(0)
+    }
+
+    /// The bytes of a `size`; 0 when there is none.
+    fn size(self, name: str) -> i64 {
+        local v = parseSize(&self.get(name))
+        self.convert(v.isSome(), name, "size()")
+        return v.unwrapOr(0)
+    }
+
+    /// The values of a `pair`, each split at its first `=`.
+    fn pairs(self, name: str) -> Vec<Pair> {
+        local out = Vec<Pair>()
+        for v in self.all(name) {
+            local at = v.find("=")
+            if at < 0 {
+                out.push(Pair(v.clone(), String()))
+            } else {
+                out.push(Pair(v.slice(0, at as usize), v.slice(at as usize + 1, v.length() - at as usize - 1)))
+            }
+        }
+        return out
+    }
+
+    fn source(self, name: str) -> Source {
+        local m = self.match(name)
+        return m == nil ? Source.None : m.source
+    }
+
+    // ---- output
+
+    /// Writes to standard output: the result of the command and nothing else.
+    fn print(self, s: str) {
+        if self.captured { self.out.append(s) } else { print(s) }
+    }
+
+    fn print(self, s: *String) { self.print(s.asStr()) }
+
+    /// The same for a String that is given away: `ctx.print(format("{}\n", n))`.
+    fn print(self, s: String) { self.print(s.asStr()) }
+
+    fn println(self, s: str) {
+        self.print(s)
+        self.print("\n")
+    }
+
+    fn println(self, s: *String) { self.println(s.asStr()) }
+    fn println(self, s: String) { self.println(s.asStr()) }
+
+    /// Writes to standard error: progress, warnings and everything that is not the result.
+    fn note(self, s: str) {
+        if self.captured { self.err.append(s) } else { eprint(s) }
+    }
+
+    fn note(self, s: *String) { self.note(s.asStr()) }
+    fn note(self, s: String) { self.note(s.asStr()) }
+
+    // ---- failing and asking
+
+    /// Ends the command with an error: `return ctx.fail(Exit.NotFound, "no_such_image", "no image `x`")`. The library
+    /// prints it, as JSON under `--json`. `code` is a fixed word a program can compare.
+    fn fail(self, exit: Exit, code: str, message: str) -> i32 {
+        local p = Problem(code, String(message))
+        p.exit = exit as i32
+        p.hint = self.nextHint.clone()
+        self.problem.set(p)
+        return exit as i32
+    }
+
+    fn fail(self, exit: Exit, code: str, message: String) -> i32 { return self.fail(exit, code, message.asStr()) }
+
+    /// Says how to fix the error of the next `fail`.
+    fn hint(self, text: str) { self.nextHint = String(text) }
+    fn hint(self, text: String) { self.nextHint = text }
+
+    /// Asks a yes or no question on the terminal. A `--yes` option of the command answers it. Without a terminal nobody can
+    /// answer, so the answer is no and the error tells the caller to pass `--yes`; the program never hangs.
+    ///
+    ///     if !ctx.confirm("Delete 3 images?") { return ctx.refused() }
+    fn confirm(self, question: str) -> bool {
+        local yes = self.lookup("yes")
+        if yes != nil && self.flag("yes") { return true }
+        if self.captured || !files.isTerminal(0) {
+            self.hint(yes != nil ? "pass --yes to confirm" : "run it in a terminal")
+            self.fail(Exit.Usage, "confirmation_required", format("this needs a confirmation: {}", question))
+            return false
+        }
+        self.note(format("{} [y/N] ", question))
+        local answer = stdin().readLine().unwrapOr(String()).trim().toLowerAscii()
+        return answer.equals("y") || answer.equals("yes")
+    }
+
+    /// The exit status after `confirm` said no.
+    fn refused(self) -> i32 {
+        if !self.problem.isEmpty() { return self.problem.get().exit }
+        return self.fail(Exit.Cancelled, "cancelled", "cancelled")
+    }
+
+    // ---- used by the library
+
+    fn convert(self, ok: bool, name: str, need: str) {
+        if !ok && self.has(name) { misuse(format("`{}` is read as a type it was not defined with; add `.{}` to its definition", name, need)) }
+    }
+
+    fn lookup(self, name: str) -> *Arg {
+        for a in self.cmd.known() {
+            if (*a).named(name) { return *a }
+        }
+        return nil
+    }
+
+    fn matchOf(self, a: *Arg) -> *Match {
+        for m in self.matches {
+            if m.arg == a { return m }
+        }
+        return nil
+    }
+
+    /// The values of the option or argument `name`, nil when it has none. A name that is not defined is a mistake in the program.
+    fn match(self, name: str) -> *Match {
+        local a = self.lookup(name)
+        if a == nil { misuse(format("command `{}` has no option or argument `{}`", &self.cmd.path(), name)) }
+        return self.matchOf(a)
+    }
+
+    /// The record of `a`, made when it has none yet.
+    fn record(self, a: *Arg) -> *Match {
+        local old = self.matchOf(a)
+        if old != nil { return old }
+        self.matches.push(Match(a))
+        return self.matches.last()
+    }
+}

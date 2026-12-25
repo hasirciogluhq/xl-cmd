@@ -1,0 +1,210 @@
+// `--schema`: the whole command tree as one JSON object, for AI agents, editors and documentation tools. An agent reads it
+// once instead of the help of every command. `--schema=brief` keeps the names and summaries, for a large program.
+//
+// The root of the document holds `schemaVersion`, the program's `name` and `version`, the shared `exitCodes`, the global
+// options, and `command`: the command `--schema` was given to, with everything under it. Hidden entries are left out.
+from "std" import String, Vec, JsonWriter
+from "arg" import Arg, Type, Takes, Builtin
+from "cmd" import Cmd, Rule
+from "parse" import usageOf
+from "problem" import exitTable
+from "value" import typeName
+
+define SCHEMA_VERSION = 1
+
+fn text(w: *JsonWriter, key: str, value: *String) {
+    if value.length() == 0 { return }
+    w.key(key)
+    w.valueString(value.asStr())
+}
+
+fn yes(w: *JsonWriter, key: str, on: bool) {
+    if !on { return }
+    w.key(key)
+    w.valueBool(true)
+}
+
+fn list(w: *JsonWriter, key: str, values: *Vec<String>) {
+    if values.isEmpty() { return }
+    w.key(key)
+    w.beginArray()
+    for v in *values { w.valueString(v.asStr()) }
+    w.endArray()
+}
+
+export fn schemaText(cmd: *Cmd, brief: bool) -> String {
+    local root = cmd.root()
+    local w = JsonWriter()
+    w.beginObject()
+    w.key("schemaVersion")
+    w.valueInt(SCHEMA_VERSION)
+    text(&w, "name", &root.name)
+    text(&w, "version", &root.versionText)
+    if !brief {
+        w.key("exitCodes")
+        w.beginArray()
+        for e in exitTable() {
+            w.beginObject()
+            w.key("code")
+            w.valueInt(e.code as i64)
+            w.key("name")
+            w.valueString(e.name)
+            w.key("meaning")
+            w.valueString(e.help)
+            w.endObject()
+        }
+        w.endArray()
+        // The options every command below takes: those of the commands above it, and its own global ones.
+        w.key("globalOptions")
+        w.beginArray()
+        for o in cmd.reachable() {
+            if (*o).inherited && !(*o).hidden { writeArg(&w, *o) }
+        }
+        w.endArray()
+    }
+    w.key("command")
+    writeCommand(&w, cmd, brief)
+    w.endObject()
+    w.out.append("\n")
+    return w.out.clone()
+}
+
+fn writeCommand(w: *JsonWriter, cmd: *Cmd, brief: bool) {
+    w.beginObject()
+    text(w, "name", &cmd.name)
+    text(w, "summary", &cmd.about)
+    if !brief {
+        text(w, "path", &cmd.path())
+        text(w, "description", &cmd.details)
+        text(w, "usage", &usageOf(cmd))
+        list(w, "aliases", &cmd.aliases)
+        text(w, "deprecated", &cmd.deprecation)
+        w.key("runnable")
+        w.valueBool(cmd.handler != nil)
+        yes(w, "readOnly", cmd.isReadOnly)
+        yes(w, "destructive", cmd.isDestructive)
+        yes(w, "idempotent", cmd.isIdempotent)
+        yes(w, "raw", cmd.verbatim)
+        if !cmd.args.isEmpty() {
+            w.key("arguments")
+            w.beginArray()
+            for a in cmd.args {
+                if !(*a).hidden { writeArg(w, *a) }
+            }
+            w.endArray()
+        }
+        local mine = Vec<*Arg>()
+        for o in cmd.options {
+            if !(*o).inherited && !(*o).hidden { mine.push(*o) }
+        }
+        if !mine.isEmpty() {
+            w.key("options")
+            w.beginArray()
+            for o in mine { writeArg(w, *o) }
+            w.endArray()
+        }
+        if !cmd.rules.isEmpty() {
+            w.key("rules")
+            w.beginArray()
+            for r in cmd.rules {
+                w.beginObject()
+                w.key("rule")
+                w.valueString(ruleName(r.rule))
+                list(w, "of", &r.names)
+                w.endObject()
+            }
+            w.endArray()
+        }
+        if !cmd.examples.isEmpty() {
+            w.key("examples")
+            w.beginArray()
+            for e in cmd.examples {
+                w.beginObject()
+                text(w, "command", &e.line)
+                text(w, "summary", &e.help)
+                w.endObject()
+            }
+            w.endArray()
+        }
+    }
+    if cmd.hasCommands() {
+        w.key("commands")
+        w.beginArray()
+        for c in cmd.commands {
+            if !(*c).hidden { writeCommand(w, *c, brief) }
+        }
+        w.endArray()
+    }
+    w.endObject()
+}
+
+fn ruleName(r: Rule) -> str {
+    switch r {
+        case Rule.AtMostOne { return "atMostOne" }
+        case Rule.ExactlyOne { return "exactlyOne" }
+        case Rule.AtLeastOne { return "atLeastOne" }
+        default { return "together" }
+    }
+}
+
+fn dashed(names: *Vec<String>, dashes: str, out: *Vec<String>) {
+    for n in *names {
+        local s = String(dashes)
+        s.append(n)
+        out.push(s)
+    }
+}
+
+fn writeArg(w: *JsonWriter, a: *Arg) {
+    w.beginObject()
+    text(w, "name", &a.key)
+    if !a.positional {
+        local flags = Vec<String>()
+        dashed(&a.longs, "--", &flags)
+        if a.negatable { dashed(&a.longs, "--no-", &flags) }
+        dashed(&a.singles, "-", &flags)
+        dashed(&a.shorts, "-", &flags)
+        list(w, "flags", &flags)
+        yes(w, "number", a.digits)
+        yes(w, "plus", a.plus)
+    }
+    text(w, "summary", &a.help)
+    text(w, "description", &a.details)
+    w.key("type")
+    if a.takes == Takes.Nothing {
+        w.valueString(a.counted ? "count" : "switch")
+    } else {
+        w.valueString(typeName(a.kind))
+        text(w, "value", &a.valueName)
+        yes(w, "valueOptional", a.takes == Takes.Optional)
+        text(w, "valueWhenOmitted", &a.implied)
+    }
+    yes(w, "required", a.mandatory)
+    yes(w, "repeatable", a.many || a.counted)
+    if a.separator != 0 { text(w, "separator", &String(1, a.separator)) }
+    if !a.choiceList.isEmpty() {
+        w.key("choices")
+        w.beginArray()
+        for c in a.choiceList {
+            w.beginObject()
+            text(w, "value", &c.value)
+            text(w, "summary", &c.help)
+            w.endObject()
+        }
+        w.endArray()
+    }
+    if a.hasRange {
+        w.key("minimum")
+        w.valueInt(a.lo)
+        w.key("maximum")
+        w.valueInt(a.hi)
+    }
+    list(w, "default", &a.defaults)
+    text(w, "env", &a.envName)
+    list(w, "conflictsWith", &a.conflictNames)
+    list(w, "needs", &a.requireNames)
+    yes(w, "afterDoubleDash", a.afterDash)
+    yes(w, "raw", a.verbatim)
+    text(w, "deprecated", &a.deprecation)
+    w.endObject()
+}

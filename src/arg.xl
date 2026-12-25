@@ -1,0 +1,380 @@
+// One option (`-o, --output <file>`) or positional argument (`<repo>`), and the reader of the spec it is written as.
+// The spec is the text the help shows, so a definition reads like its own documentation:
+//
+//   -v, --verbose           a switch
+//   -o, --output <file>     an option with a required value
+//   --color [when]          the value may be left out; it is then given only as `--color=when`
+//   -e, --env <K=V>...      may be repeated, every value is kept
+//   --[no-]pager            a switch with a `--no-pager` form
+//   -name <pattern>         a long name with one dash (find, java, go)
+//   -<n>                    a number as the option itself (`head -5`, `git log -3`)
+//   +<toolchain>            a word that starts with `+` (`cargo +nightly`, `date +%F`)
+//   <src>  [dir]  <file>... [arg]...   positional: required, optional, and repeated
+from "std" import String, Vec, Option, format, view
+from "problem" import misuse
+from "context" import Context
+from "completion" import Completion
+
+/// What a value must look like. Every value stays text; the typed getters of `Context` convert it.
+export enum Type { Text, Int, Float, Bool, File, Dir, Duration, Size, Pair }
+
+/// Whether an option is followed by a value.
+export enum Takes { Nothing, Optional, Value }
+
+/// The options the library adds itself.
+export enum Builtin { No, Help, Version, Schema, Json, Completion }
+
+export class Choice {
+    value: String
+    help: String
+
+    fn init(self, value: String, help: String) {
+        self.value = value
+        self.help = help
+    }
+}
+
+export class Arg {
+    /// The name handlers use: the first long name, else the short one, else the value name.
+    key: String
+    longs: Vec<String>       // `--name`, the first is the one shown
+    singles: Vec<String>     // `-name`
+    shorts: Vec<String>      // `-n`, one ASCII character each
+    digits: bool             // `-<n>`
+    plus: bool               // `+<x>`
+    positional: bool
+    takes: Takes
+    many: bool
+    counted: bool
+    negatable: bool
+    mandatory: bool
+    valueName: String
+    help: String
+    details: String
+    kind: Type
+    mustExist: bool
+    extensions: Vec<String>
+    hasRange: bool
+    lo: i64
+    hi: i64
+    choiceList: Vec<Choice>
+    defaults: Vec<String>
+    implied: String          // the value of an option whose optional value is left out
+    envName: String
+    separator: u8            // 0: values are not split
+    inherited: bool
+    hidden: bool
+    deprecation: String
+    heading: String
+    conflictNames: Vec<String>
+    requireNames: Vec<String>
+    afterDash: bool
+    verbatim: bool
+    completer: fn(*Completion)
+    validator: fn(*String) -> Option<String>
+    builtin: Builtin
+
+    fn init(self, spec: str, help: str, positional: bool) {
+        self.help = String(help)
+        self.positional = positional
+        if positional { readArgument(self, spec) } else { readOption(self, spec) }
+    }
+
+    // ---- values
+
+    fn int(self) -> *Arg { return self.typed(Type.Int) }
+    fn float(self) -> *Arg { return self.typed(Type.Float) }
+    fn bool(self) -> *Arg { return self.typed(Type.Bool) }
+    /// A length of time: `500ms`, `30s`, `1h30m`, `2d` (a plain number is seconds). `Context.duration` gives milliseconds.
+    fn duration(self) -> *Arg { return self.typed(Type.Duration) }
+    /// A number of bytes: `512`, `64k`, `1.5MB`, `2GiB`. `k`, `m`, `g`, `t` alone and with `iB` are powers of 1024, with `B` of 1000.
+    fn size(self) -> *Arg { return self.typed(Type.Size) }
+    /// `key=value`; read with `Context.pairs`.
+    fn pair(self) -> *Arg { return self.typed(Type.Pair) }
+    /// A path; the shell completes files.
+    fn file(self) -> *Arg { return self.typed(Type.File) }
+
+    /// A path whose completion offers only the given extensions: `file("yml|yaml")`. Other names are still accepted.
+    fn file(self, extensions: str) -> *Arg {
+        for e in String(extensions).split("|") { self.extensions.push(e.clone()) }
+        return self.typed(Type.File)
+    }
+
+    /// A path; the shell completes directories.
+    fn dir(self) -> *Arg { return self.typed(Type.Dir) }
+
+    /// The path of `file` or `dir` must exist and be of that kind.
+    fn exists(self) -> *Arg {
+        self.mustExist = true
+        return self
+    }
+
+    /// Limits an `int` (its value), `duration` (milliseconds) or `size` (bytes) to `lo..=hi`.
+    fn range(self, lo: i64, hi: i64) -> *Arg {
+        if self.kind == Type.Text { self.kind = Type.Int }
+        self.hasRange = true
+        self.lo = lo
+        self.hi = hi
+        return self
+    }
+
+    /// The only accepted values: `choices("auto|always|never")`.
+    fn choices(self, all: str) -> *Arg {
+        for c in String(all).split("|") { self.choiceList.push(Choice(c.clone(), String())) }
+        return self
+    }
+
+    /// Adds one accepted value with its own help.
+    fn choice(self, value: str, help: str) -> *Arg {
+        self.choiceList.push(Choice(String(value), String(help)))
+        return self
+    }
+
+    /// The value when nothing gives one. Call it again to add values to a repeated option.
+    fn default(self, value: str) -> *Arg {
+        self.defaults.push(String(value))
+        self.mandatory = false
+        return self
+    }
+
+    /// The value of `--color` alone, for an option written `--color [when]`.
+    fn implies(self, value: str) -> *Arg {
+        self.implied = String(value)
+        return self
+    }
+
+    /// The environment variable that gives the value when the command line does not.
+    fn env(self, name: str) -> *Arg {
+        self.envName = String(name)
+        return self
+    }
+
+    /// Splits each value at `by`, so `--tag a,b` is two values. The option keeps every value.
+    fn split(self, by: u8) -> *Arg {
+        self.separator = by
+        self.many = true
+        return self
+    }
+
+    /// A check of its own: returns None to accept the value, or what is wrong with it.
+    fn check(self, f: fn(*String) -> Option<String>) -> *Arg {
+        self.validator = f
+        return self
+    }
+
+    // ---- behavior
+
+    /// Counts how often the switch is given (`-vvv` is 3; read with `Context.count`).
+    fn count(self) -> *Arg {
+        self.counted = true
+        return self
+    }
+
+    fn required(self) -> *Arg {
+        self.mandatory = true
+        return self
+    }
+
+    /// The option also works after every subcommand of its command.
+    fn global(self) -> *Arg {
+        self.inherited = true
+        return self
+    }
+
+    /// Cannot be used together with the named options (`conflicts("json|yaml")`).
+    fn conflicts(self, names: str) -> *Arg {
+        for n in String(names).split("|") { self.conflictNames.push(n.clone()) }
+        return self
+    }
+
+    /// Needs the named options too.
+    fn needs(self, names: str) -> *Arg {
+        for n in String(names).split("|") { self.requireNames.push(n.clone()) }
+        return self
+    }
+
+    /// For the last argument: takes only what follows `--` (`cargo run -- args`, `kubectl exec pod -- cmd`).
+    fn last(self) -> *Arg {
+        self.afterDash = true
+        return self
+    }
+
+    /// For the last argument: every word from here on is taken as it is, options included (`docker run image cmd -x`).
+    fn raw(self) -> *Arg {
+        self.verbatim = true
+        self.many = true
+        return self
+    }
+
+    // ---- help and completion
+
+    /// More text, shown by `--help` but not by `-h`.
+    fn long(self, text: str) -> *Arg {
+        self.details = String(text)
+        return self
+    }
+
+    /// Another long name that works but is not shown.
+    fn alias(self, name: str) -> *Arg {
+        self.longs.push(String(name))
+        return self
+    }
+
+    /// The heading of the help section the option is listed under.
+    fn group(self, heading: str) -> *Arg {
+        self.heading = String(heading)
+        return self
+    }
+
+    /// Works, but is not shown in help, schema and completion.
+    fn hide(self) -> *Arg {
+        self.hidden = true
+        return self
+    }
+
+    /// Works with a warning; `note` says what to use instead.
+    fn deprecated(self, note: str) -> *Arg {
+        self.deprecation = String(note)
+        return self
+    }
+
+    /// Candidates computed when the user presses Tab.
+    fn complete(self, f: fn(*Completion)) -> *Arg {
+        self.completer = f
+        return self
+    }
+
+    // ---- used by the library
+
+    fn typed(self, t: Type) -> *Arg {
+        self.kind = t
+        return self
+    }
+
+    /// True when `name` (no dashes) is one of the names of this option or argument.
+    fn named(self, name: str) -> bool {
+        return self.key.equals(name) || has(&self.longs, name) || has(&self.singles, name) || has(&self.shorts, name)
+    }
+
+    /// How messages name it: `--output`, `-x` or `<repo>`.
+    fn display(self) -> String {
+        if self.positional { return format("<{}>", &self.valueName) }
+        if !self.longs.isEmpty() { return format("--{}", self.longs.first()) }
+        if !self.singles.isEmpty() { return format("-{}", self.singles.first()) }
+        if !self.shorts.isEmpty() { return format("-{}", self.shorts.first()) }
+        return format("{}<{}>", self.plus ? "+" : "-", &self.valueName)
+    }
+
+    /// The value part as the help shows it: ` <file>`, `[=when]`, ` <K=V>...`, or nothing.
+    fn valueText(self) -> String {
+        if self.takes == Takes.Nothing { return String(self.counted ? "..." : "") }
+        local out = self.takes == Takes.Optional ? format("[={}]", &self.valueName) : format(" <{}>", &self.valueName)
+        if self.many { out.append("...") }
+        return out
+    }
+
+    /// `<repo>`, `[dir]`, `<file>...`, as the usage line shows a positional argument.
+    fn usageText(self) -> String {
+        local out = self.mandatory ? format("<{}>", &self.valueName) : format("[{}]", &self.valueName)
+        if self.many { out.append("...") }
+        return self.afterDash ? format(self.mandatory ? "-- {}" : "[-- {}]", &out) : out
+    }
+}
+
+export fn has(names: *Vec<String>, name: str) -> bool {
+    for n in *names {
+        if n.equals(name) { return true }
+    }
+    return false
+}
+
+fn isNameEnd(c: u8) -> bool {
+    return c == b' ' || c == b',' || c == b'<' || c == b'[' || c == b'='
+}
+
+/// Reads `<name>` or `[name]` at `i` with an optional `...`, sets the value name and `many`, and returns the index after it.
+fn readValue(a: *Arg, spec: str, first: usize) -> usize {
+    local close = spec[first] == b'<' ? b'>' : b']'
+    local i = first + 1
+    if i < spec.len && spec[i] == b'=' { i++ }
+    local start = i
+    while i < spec.len && spec[i] != close { i++ }
+    if i >= spec.len || i == start { misuse(format("bad spec `{}`: a value is written `<name>` or `[name]`", spec)) }
+    a.valueName = String(view(spec, start, i - start))
+    i++
+    if a.valueName.endsWith("...") {
+        a.valueName = a.valueName.slice(0, a.valueName.length() - 3)
+        a.many = true
+    }
+    if i + 3 <= spec.len && view(spec, i, 3) == "..." {
+        a.many = true
+        i += 3
+    }
+    return i
+}
+
+fn readArgument(a: *Arg, spec: str) {
+    if spec.len < 3 || (spec[0] != b'<' && spec[0] != b'[') { misuse(format("bad argument spec `{}`: write `<name>` or `[name]`", spec)) }
+    a.mandatory = spec[0] == b'<'
+    a.takes = Takes.Value
+    if readValue(a, spec, 0) != spec.len { misuse(format("bad argument spec `{}`: text after the value", spec)) }
+    a.key = a.valueName.clone()
+}
+
+fn readOption(a: *Arg, spec: str) {
+    local i: usize = 0
+    while i < spec.len {
+        local c = spec[i]
+        if c == b' ' || c == b',' || c == b'=' {
+            i++
+            continue
+        }
+        if c == b'<' || (c == b'[') {
+            a.takes = c == b'<' ? Takes.Value : Takes.Optional
+            i = readValue(a, spec, i)
+            continue
+        }
+        local open = i + 1 < spec.len && spec[i + 1] == b'<'
+        if (c == b'-' || c == b'+') && open {
+            if c == b'+' {
+                a.plus = true
+            } else {
+                a.digits = true
+                a.kind = Type.Int
+            }
+            a.takes = Takes.Value
+            i = readValue(a, spec, i + 1)
+            continue
+        }
+        if c != b'-' { misuse(format("bad option spec `{}`: a name starts with `-`", spec)) }
+        local double = i + 1 < spec.len && spec[i + 1] == b'-'
+        i += double ? 2 : 1
+        if double && i + 5 <= spec.len && view(spec, i, 5) == "[no-]" {
+            a.negatable = true
+            i += 5
+        }
+        local start = i
+        while i < spec.len && !isNameEnd(spec[i]) { i++ }
+        if i == start { misuse(format("bad option spec `{}`: a name is missing", spec)) }
+        local name = String(view(spec, start, i - start))
+        if double {
+            a.longs.push(name)
+        } else if name.length() == 1 {
+            a.shorts.push(name)
+        } else {
+            a.singles.push(name)
+        }
+    }
+    if !a.longs.isEmpty() {
+        a.key = a.longs.first().clone()
+    } else if !a.singles.isEmpty() {
+        a.key = a.singles.first().clone()
+    } else if !a.shorts.isEmpty() {
+        a.key = a.shorts.first().clone()
+    } else if a.digits || a.plus {
+        a.key = a.valueName.clone()
+    } else {
+        misuse(format("bad option spec `{}`: it has no name", spec))
+    }
+    if a.negatable && a.takes != Takes.Nothing { misuse(format("bad option spec `{}`: a `[no-]` option takes no value", spec)) }
+}

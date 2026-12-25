@@ -1,0 +1,23 @@
+// The example of the README.
+from "std" import format
+from "../src" import Cmd, Context, Exit
+
+fn greet(ctx: *Context) -> i32 {
+    if ctx.get("name").equals("nobody") {
+        ctx.hint("name somebody")
+        return ctx.fail(Exit.NotFound, "no_such_person", "there is nobody to greet")
+    }
+    for i in 0..ctx.int("times") { ctx.println(format("{}, {}!", &ctx.get("greeting"), &ctx.get("name"))) }
+    return 0
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local app = Cmd("greet", "Greets people").version("0.1.0").json()
+
+    local hello = app.command("hello", "Say hello to somebody").run(greet)
+    hello.arg("<name>", "Who to greet")
+    hello.option("-n, --times <n>", "How often").int().range(1, 10).default("1")
+    hello.option("-g, --greeting <word>", "The word to use").env("GREETING").default("Hello")
+    hello.example("greet hello Ada -n 2", "Twice")
+    return app.main(argc, argv)
+}

@@ -1,0 +1,5 @@
+.xlang/
+xlang.local.toml
+xlang.lock
+*.o
+.DS_Store

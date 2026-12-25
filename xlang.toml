@@ -1,0 +1,6 @@
+[package]
+name = "github.com/hasirciogluhq/xl-cmd"
+description = "Command-line programs: commands, options, help, shell completion and a machine-readable schema"
+root = "src"
+
+[dependencies]

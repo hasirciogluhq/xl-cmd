@@ -1,0 +1,242 @@
+// Running a program: the library's own options and commands are added to the tree, the words are read, and then the
+// handler runs or the library answers (help, version, schema, completion).
+from "std" import String, Vec, Option, Result, format, print
+from "std/os/args" import fromArgv, parseCommandLine
+from "arg" import Arg, Builtin
+from "check" import checkTree
+from "cmd" import Cmd
+from "complete" import completeWords
+from "context" import Context, Source
+from "help" import helpText
+from "parse" import Parser, expandFiles
+from "problem" import Problem, Exit
+from "report" import report
+from "schema" import schemaText
+from "shells" import shellScript
+from "text" import Style, colorful, lineWidth
+
+/// What `Cmd.capture` returns.
+export class Captured {
+    exit: i32
+    out: String
+    err: String
+
+    fn init(self, exit: i32, out: String, err: String) {
+        self.exit = exit
+        self.out = out
+        self.err = err
+    }
+}
+
+/// Adds what the library provides. A name the program defines itself is left to it.
+fn prepare(root: *Cmd) {
+    if root.prepared { return }
+    root.prepared = true
+    if root.jsonOn { add(root, "", "--json", "Print the result and errors as JSON", Builtin.Json) }
+    add(root, "-h", "--help", "Show help; -h is the short form", Builtin.Help)
+    if root.versionText.length() > 0 { add(root, "-V", "--version", "Print the version", Builtin.Version) }
+    add(root, "", "--schema [part]", "Describe the command and everything under it as JSON; `brief` lists only names", Builtin.Schema)
+    if root.commands.isEmpty() {
+        add(root, "", "--completion <shell>", "Print the completion script of a shell", Builtin.Completion)
+    } else {
+        if root.find("help") == nil {
+            local help = root.command("help", "Show the help of a command")
+            help.builtin = Builtin.Help
+            help.arg("[command]...", "The command and its subcommands")
+            help.readOnly().run(runHelp)
+        }
+        if root.find("completion") == nil {
+            local c = root.command("completion", "Print the completion script of a shell")
+            c.builtin = Builtin.Completion
+            c.long("Print the script that makes the shell complete this program's commands, options and values.")
+            c.arg("<shell>", "The shell").choices("bash|zsh|fish|powershell")
+            local name = root.name.asStr()
+            c.epilog(format("Load it now or from the shell's start-up file:\n  bash        source <({} completion bash)\n  zsh         source <({} completion zsh)\n  fish        {} completion fish | source\n  powershell  {} completion powershell | Out-String | Invoke-Expression", name, name, name, name).asStr())
+            c.readOnly().run(runCompletion)
+        }
+    }
+    checkTree(root)
+}
+
+/// Adds the global option `short, long` with the names that are still free on the root.
+fn add(root: *Cmd, short: str, long: str, help: str, kind: Builtin) {
+    local probe = Arg(long, "", false)
+    for o in root.options {
+        if (*o).named(probe.key.asStr()) { return }
+    }
+    local spec = String(short)
+    for o in root.options {
+        if short.len > 0 && (*o).named(String(short).slice(1, 1).asStr()) { spec.clear() }
+    }
+    spec.append(" ")
+    spec.append(long)
+    local a = root.option(spec.asStr(), help).global()
+    a.builtin = kind
+    if kind == Builtin.Schema { a.choices("full|brief").implies("full") }
+    if kind == Builtin.Completion { a.choices("bash|zsh|fish|powershell") }
+}
+
+export fn runMain(root: *Cmd, argc: i32, argv: **u8, state: *void) -> i32 {
+    local all = fromArgv(argc, argv)
+    local words = Vec<String>()
+    if root.multiCall && !all.isEmpty() {
+        local file = baseName(all.first())
+        if root.find(file.asStr()) != nil { words.push(file) }
+    }
+    for w, i in all {
+        if i > 0 { words.push(w.clone()) }
+    }
+    return runArgs(root, &words, state)
+}
+
+/// The file name of a path without `.exe`.
+fn baseName(path: *String) -> String {
+    local cut = path.findLast("/")
+    local back = path.findLast("\\")
+    if back > cut { cut = back }
+    local name = path.slice((cut + 1) as usize, path.length() - (cut + 1) as usize)
+    return name.endsWith(".exe") ? name.slice(0, name.length() - 4) : name
+}
+
+export fn runArgs(root: *Cmd, words: *Vec<String>, state: *void) -> i32 {
+    local ctx = Context(root, state)
+    return runWords(&ctx, words)
+}
+
+export fn runCaptured(root: *Cmd, line: str, state: *void) -> Captured {
+    local ctx = Context(root, state)
+    ctx.captured = true
+    // The splitter reads the first word as a program path, without escapes; `x` stands in for it.
+    local words = parseCommandLine(format("x {}", line).asStr())
+    words.remove(0)
+    local exit = runWords(&ctx, &words)
+    return Captured(exit, ctx.out.clone(), ctx.err.clone())
+}
+
+fn runWords(ctx: *Context, given: *Vec<String>) -> i32 {
+    local root = ctx.cmd
+    prepare(root)
+    // `__complete <shell> <index> words...` is how the completion scripts ask for candidates (complete.xl).
+    if given.length() >= 3 && given.first().equals("__complete") {
+        ctx.print(completeWords(root, given, ctx.state))
+        return 0
+    }
+    local words = given.clone()
+    if root.atFiles {
+        switch expandFiles(given) {
+            case Result.Ok(all) { words = all }
+            case Result.Err(p) { return stop(ctx, &p) }
+        }
+    }
+    // `--json` must also shape an error that comes before it on the line.
+    if root.jsonOn {
+        for w in words {
+            if w.equals("--") { break }
+            if w.equals("--json") { ctx.json = true }
+        }
+    }
+    local parser = Parser(ctx, &words, false)
+    parser.read()
+    if parser.asked != Builtin.No { return answer(ctx, parser.asked, parser.askedLong) }
+    if !parser.failed() { parser.place() }
+    local cmd = ctx.cmd
+    if !parser.failed() && !parser.external && cmd.handler == nil { return noHandler(ctx) }
+    if !parser.failed() { parser.complete() }
+    if !parser.failed() { parser.check() }
+    if parser.failed() { return stop(ctx, parser.problem.get()) }
+    warn(ctx)
+    return handle(ctx, parser.external)
+}
+
+fn stop(ctx: *Context, p: *Problem) -> i32 {
+    report(ctx, p)
+    return p.exit
+}
+
+/// A command that only groups others was called alone: its help on standard error, and the usage status.
+fn noHandler(ctx: *Context) -> i32 {
+    local p = Problem("missing_command", format("`{}` needs a command", &ctx.cmd.path()))
+    p.hint = format("see `{} --help`", &ctx.cmd.path())
+    if !ctx.json {
+        ctx.note(helpText(ctx.cmd, false, lineWidth(), Style { on: !ctx.captured && colorful(2) }))
+        return p.exit
+    }
+    for c in ctx.cmd.commands {
+        if !(*c).hidden { p.candidates.push((*c).name.clone()) }
+    }
+    return stop(ctx, &p)
+}
+
+fn warn(ctx: *Context) {
+    if ctx.cmd.deprecation.length() > 0 { ctx.note(format("warning: `{}` is deprecated: {}\n", &ctx.cmd.path(), &ctx.cmd.deprecation)) }
+    for m in ctx.matches {
+        if m.source == Source.CommandLine && m.arg.deprecation.length() > 0 {
+            ctx.note(format("warning: `{}` is deprecated: {}\n", &m.arg.display(), &m.arg.deprecation))
+        }
+    }
+}
+
+fn handle(ctx: *Context, external: bool) -> i32 {
+    local chain = Vec<*Cmd>()      // from the command up to the root
+    local c = ctx.cmd
+    while c != nil {
+        chain.push(c)
+        c = c.parent
+    }
+    local code: i32 = 0
+    for i in 0..chain.length() {
+        local hook = (*chain.get(chain.length() - 1 - i)).beforeHook
+        if hook != nil && code == 0 { code = hook(ctx) }
+    }
+    if code == 0 {
+        local run = external ? ctx.cmd.otherHandler : ctx.cmd.handler
+        code = run(ctx)
+    }
+    for up in chain {
+        local hook = (*up).afterHook
+        if hook != nil { code = hook(ctx, code) }
+    }
+    // A handler that failed and returned something else than the status of its error still ends with an error.
+    if !ctx.problem.isEmpty() && code != 0 { report(ctx, ctx.problem.get()) }
+    return code
+}
+
+fn answer(ctx: *Context, what: Builtin, long: bool) -> i32 {
+    local cmd = ctx.cmd
+    if what == Builtin.Help { ctx.print(helpText(cmd, long, lineWidth(), Style { on: !ctx.captured && colorful(1) })) }
+    if what == Builtin.Version { ctx.print(format("{} {}\n", &cmd.root().name, &cmd.root().versionText)) }
+    if what == Builtin.Schema { ctx.print(schemaText(cmd, ctx.get("schema").equals("brief"))) }
+    if what == Builtin.Completion { return script(ctx, &ctx.get("completion")) }
+    return 0
+}
+
+fn script(ctx: *Context, shell: *String) -> i32 {
+    switch shellScript(shell, &ctx.cmd.root().name) {
+        case Option.Some(text) {
+            ctx.print(text)
+            return 0
+        }
+        case Option.None {
+            return stop(ctx, &Problem("invalid_value", format("no completion for the shell `{}`: expected one of bash, zsh, fish, powershell", shell)))
+        }
+    }
+}
+
+fn runCompletion(ctx: *Context) -> i32 {
+    return script(ctx, &ctx.get("shell"))
+}
+
+/// `git help remote add`
+fn runHelp(ctx: *Context) -> i32 {
+    local cmd = ctx.cmd.root()
+    for w in ctx.words {
+        local next = cmd.find(w.asStr())
+        if next == nil {
+            ctx.hint(format("see `{} --help`", &cmd.path()))
+            return ctx.fail(Exit.Usage, "unknown_command", format("`{}` has no command `{}`", &cmd.path(), w))
+        }
+        cmd = next
+    }
+    ctx.print(helpText(cmd, true, lineWidth(), Style { on: !ctx.captured && colorful(1) }))
+    return 0
+}

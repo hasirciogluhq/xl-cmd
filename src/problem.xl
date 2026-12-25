@@ -1,0 +1,66 @@
+// What a command ends with: the exit statuses every xl-cmd program shares, and the one error record that is printed
+// as text for people and as JSON for programs (report.xl).
+from "std" import String, Vec
+
+/// Exit statuses with one fixed meaning, so a script or an AI agent can branch on them without reading any text.
+/// 0 to 2 follow the usual Unix habit (2 is the usage error of getopt(1) and Bash); `Cancelled` is 128 + SIGINT.
+export enum Exit {
+    Ok = 0,
+    Failure = 1,
+    Usage = 2,
+    NotFound = 3,
+    Denied = 4,
+    Conflict = 5,
+    Unavailable = 6,
+    Timeout = 7,
+    Cancelled = 130
+}
+
+/// The name and the meaning of every `Exit`, in the order the schema lists them.
+export fn exitTable() -> Vec<ExitInfo> {
+    local all = Vec<ExitInfo>()
+    all.push(ExitInfo { code: 0, name: "ok", help: "success" })
+    all.push(ExitInfo { code: 1, name: "failure", help: "the command ran and failed" })
+    all.push(ExitInfo { code: 2, name: "usage", help: "the command line is wrong; nothing was done" })
+    all.push(ExitInfo { code: 3, name: "not_found", help: "something the command needs does not exist" })
+    all.push(ExitInfo { code: 4, name: "denied", help: "missing permission or credentials" })
+    all.push(ExitInfo { code: 5, name: "conflict", help: "the target exists already or changed meanwhile" })
+    all.push(ExitInfo { code: 6, name: "unavailable", help: "a service is unreachable; safe to retry" })
+    all.push(ExitInfo { code: 7, name: "timeout", help: "the time limit passed; safe to retry" })
+    all.push(ExitInfo { code: 130, name: "cancelled", help: "the user said no or interrupted the command" })
+    return all
+}
+
+export struct ExitInfo { code: i32, name: str, help: str }
+
+/// An error of the command line or of a handler (`Context.fail`).
+export class Problem {
+    /// Stable and machine-readable: `unknown_option`, `missing_argument`, or the handler's own word.
+    code: String
+    message: String
+    /// How to fix it, one sentence; may be empty.
+    hint: String
+    /// The option, argument or word the error is about, as the user would write it; may be empty.
+    subject: String
+    /// The names or values that were probably meant or are allowed.
+    candidates: Vec<String>
+    exit: i32
+
+    fn init(self, code: str, message: String) {
+        self.code = String(code)
+        self.message = message
+        self.exit = Exit.Usage as i32
+    }
+
+    /// True when the same command may succeed later without a change.
+    fn retryable(self) -> bool {
+        return self.exit == Exit.Unavailable as i32 || self.exit == Exit.Timeout as i32
+    }
+}
+
+/// Stops the program for a mistake in the command definition itself, never for a user's input.
+export fn misuse(text: String) -> never {
+    local whole = String("xl-cmd: ")
+    whole.append(&text)
+    panic(whole.cstr())
+}
