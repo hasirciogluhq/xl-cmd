@@ -1,0 +1,53 @@
+// `@cli`: a class that is the options of a command.
+from "std" import String, Vec, Option, format
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectEqStr, expect
+from "../src" import Cmd, Context, cli
+
+@cli
+class Fetch {
+    @arg("<url>...", "What to fetch")
+    urls: Vec<String>
+    @option("-n, --retries <n>", "How often", value = 3, range = "0|9")
+    retries: i32
+    @option("-v, --verbose", "Say more", count)
+    verbose: i64
+    @option("--[no-]cache", "Use the cache", value = "true")
+    cache: bool
+    @option("-o <file>", "Where to", file)
+    output: Option<String>
+    @option("--port <p>", "The port", int)
+    port: Option<i64>
+    @option("--timeout <t>", "How long", duration, value = "30s")
+    timeout: i64
+    @option("--mode <m>", "How", choices = "fast|safe", value = "fast")
+    mode: String
+    /// Not an option.
+    seen: i64
+}
+
+fn fetch(ctx: *Context) -> i32 {
+    local a = Fetch()
+    a.read(ctx)
+    ctx.print(format("{} {} {} {} {} ", a.urls.length(), a.retries, a.verbose, a.cache, a.timeout))
+    ctx.print(&a.mode)
+    ctx.print(a.output.isSome() ? " to a file" : " none")
+    ctx.print(format(" {} {}", a.port.unwrapOr(-1), a.seen))
+    return 0
+}
+
+fn fields(t: *T) {
+    local c = Cmd("tool", "")
+    Fetch().define(c.command("fetch", "Fetch it").run(fetch))
+    expectEqStr(t, c.capture("fetch a").out.asStr(), "1 3 0 true 30000 fast none -1 0")
+    expectEqStr(t, c.capture("fetch a b -vvn1 --no-cache -o x --port 80 --timeout 1m --mode=safe").out.asStr(), "2 1 2 false 60000 safe to a file 80 0")
+    expect(t, c.capture("fetch a -n 10").err.contains("must be from 0 to 9"), "the range is checked")
+    expect(t, c.capture("fetch").err.contains("needs `<url>`"), "the argument is required")
+    expect(t, c.capture("fetch a --mode x").err.contains("expected one of fast, safe"), "the choices are checked")
+}
+
+@entry fn main() -> i32 {
+    local s: Suite
+    suiteInit(&s)
+    test(&s, "fields", fields)
+    return suiteRun(&s)
+}
