@@ -113,6 +113,7 @@ fn build(ctx: *Context) -> i32 {
     r.option("--rm", "Remove the container when it stops")
     r.option("--name <name>", "The container's name")
     r.option("-e, --env <K=V>...", "Set an environment variable").pair()
+    r.option("--env-file <path>...", "Read environment variables from a file").file("env")
     r.option("-v, --volume <src:dst>...", "Mount a directory or a volume")
     r.option("-p, --publish <host:container>...", "Publish a port")
     r.option("-m, --memory <size>", "Memory limit").size().range(6291456, 1099511627776)

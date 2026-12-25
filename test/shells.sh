@@ -8,7 +8,7 @@ export PATH="$bin:$PATH"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work" || exit 1
-mkdir subdir; touch notes.txt app.Dockerfile
+mkdir subdir; touch notes.txt app.Dockerfile prod.env
 pass=0; fail=0
 
 # check <shell> <line> <candidates, blank-separated and sorted> <what the shell offered, one per line>
@@ -50,6 +50,7 @@ cases bash
 check bash 'docker run --pull=al' 'always' "$(bash_offers 'docker run --pull=al')"
 check bash 'docker run --pull=' 'always missing never' "$(bash_offers 'docker run --pull=')"
 check bash 'docker build ' 'subdir' "$(bash_offers 'docker build ')"
+check bash 'docker run --env-file ' 'prod.env subdir' "$(bash_offers 'docker run --env-file ')"
 
 if command -v zsh >/dev/null; then
   # A real interactive zsh on a pseudo terminal; the candidates are caught where the completion system adds them.
@@ -70,6 +71,7 @@ EOF
   cases zsh
   check zsh 'docker run --pull=al' '--pull=always' "$(zsh_offers 'docker run --pull=al')"
   check zsh 'docker build ' 'subdir' "$(zsh_offers 'docker build ' | sed 's,/$,,')"
+  check zsh 'docker run --env-file ' 'prod.env subdir' "$(zsh_offers 'docker run --env-file ' | sed 's,/$,,')"
 else
   echo "skip [zsh]"
 fi
@@ -79,6 +81,7 @@ if command -v fish >/dev/null; then
   cases fish
   check fish 'docker run --pull=al' '--pull=always' "$(fish_offers 'docker run --pull=al')"
   check fish 'docker build ' 'subdir/' "$(fish_offers 'docker build ')"
+  check fish 'docker run --env-file ' 'prod.env subdir/' "$(fish_offers 'docker run --env-file ')"
 else
   echo "skip [fish]"
 fi
@@ -92,6 +95,7 @@ EOF
   cases pwsh
   check pwsh 'docker run --pull=al' '--pull=always' "$(pwsh_offers 'docker run --pull=al')"
   check pwsh 'docker build ' 'subdir' "$(pwsh_offers 'docker build ' | sed 's,^\.[/\\],,')"
+  check pwsh 'docker run --env-file ' 'prod.env subdir' "$(pwsh_offers 'docker run --env-file ' | sed 's,^\.[/\\],,')"
 else
   echo "skip [pwsh]"
 fi
