@@ -1,0 +1,53 @@
+// Printing a `Problem`: text for people, one JSON object for programs. Both go to standard error, so standard output holds
+// the result of a command and nothing else.
+from "std" import String, format, JsonWriter
+from "cmd" import Cmd
+from "context" import Context
+from "problem" import Problem
+from "text" import Style, colorful
+
+export fn report(ctx: *Context, p: *Problem) {
+    if ctx.json {
+        ctx.note(problemJson(ctx.cmd, p))
+        ctx.note("\n")
+        return
+    }
+    local style = Style { on: !ctx.captured && colorful(2) }
+    ctx.note(format("{} {}\n", &style.error("error:"), &p.message))
+    if p.hint.length() > 0 { ctx.note(format("{} {}\n", &style.hint("hint:"), &p.hint)) }
+}
+
+/// `{"error":{"code":"unknown_option","message":...,"hint":...,"subject":...,"candidates":[...],"exit":2,"retryable":false,"command":"git clone"}}`
+export fn problemJson(cmd: *Cmd, p: *Problem) -> String {
+    local w = JsonWriter()
+    w.beginObject()
+    w.key("error")
+    w.beginObject()
+    w.key("code")
+    w.valueString(p.code.asStr())
+    w.key("message")
+    w.valueString(p.message.asStr())
+    if p.hint.length() > 0 {
+        w.key("hint")
+        w.valueString(p.hint.asStr())
+    }
+    if p.subject.length() > 0 {
+        w.key("subject")
+        w.valueString(p.subject.asStr())
+    }
+    if !p.candidates.isEmpty() {
+        w.key("candidates")
+        w.beginArray()
+        for c in p.candidates { w.valueString(c.asStr()) }
+        w.endArray()
+    }
+    w.key("exit")
+    w.valueInt(p.exit as i64)
+    w.key("retryable")
+    w.valueBool(p.retryable())
+    w.key("command")
+    w.valueString(cmd.path().asStr())
+    w.endObject()
+    w.endObject()
+    return w.out.clone()
+}

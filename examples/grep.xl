@@ -1,0 +1,110 @@
+// A working grep: one command without subcommands, clustered switches, a repeated option, an optional value, a number as an
+// option, standard input, and an exit status of its own (1: nothing matched).
+//
+//   grep -rin -e todo -e fixme --include '*.xl' src
+//   grep -5 needle notes.txt        five lines of context
+from "std" import String, Vec, Option, Result, format, files, fsReadAllString, stdin, globMatch, Regex, regexCompile, regexErrorText
+from "../src" import Cmd, Context, Exit
+
+struct Search {
+    ctx: *Context
+    patterns: *Vec<Regex>
+    names: bool
+    found: i64
+}
+
+fn matches(s: *Search, line: *String) -> bool {
+    for p in *s.patterns {
+        if p.isMatch(line) { return true }
+    }
+    return false
+}
+
+fn searchText(s: *Search, name: *String, text: *String) {
+    local ctx = s.ctx
+    local lines = text.lines()
+    local around = ctx.int("context")
+    local hits: i64 = 0
+    local shownTo: i64 = -1           // the last line already printed
+    for line, i in lines {
+        if matches(s, line) == ctx.flag("invert-match") { continue }
+        hits++
+        if ctx.flag("count") || ctx.flag("files-with-matches") || ctx.flag("quiet") { continue }
+        local lo = (i as i64) - around
+        local hi = (i as i64) + around
+        if lo <= shownTo { lo = shownTo + 1 }
+        if hi >= lines.length() as i64 { hi = lines.length() as i64 - 1 }
+        for k in lo..hi + 1 {
+            local mark = k == i as i64 ? ":" : "-"
+            if s.names { ctx.print(format("{}{}", name, mark)) }
+            if ctx.flag("line-number") { ctx.print(format("{}{}", k + 1, mark)) }
+            ctx.println(lines.get(k as usize))
+        }
+        shownTo = hi
+    }
+    s.found += hits
+    if ctx.flag("count") { ctx.println(s.names ? format("{}:{}", name, hits) : format("{}", hits)) }
+    if ctx.flag("files-with-matches") && hits > 0 { ctx.println(name) }
+}
+
+fn searchPath(s: *Search, path: *String, given: bool) {
+    if files.isDir(path) {
+        if !s.ctx.flag("recursive") {
+            s.ctx.note(format("grep: {}: is a directory\n", path))
+            return
+        }
+        for name in files.listDir(path) { searchPath(s, &format("{}/{}", path, name), false) }
+        return
+    }
+    local wanted = s.ctx.all("include")
+    local base = path.slice((path.findLast("/") + 1) as usize, path.length() - (path.findLast("/") + 1) as usize)
+    local take = given || wanted.isEmpty()
+    for glob in wanted {
+        if globMatch(glob.asStr(), base.asStr()) { take = true }
+    }
+    if take { searchText(s, path, &fsReadAllString(path.cstr())) }
+}
+
+fn grep(ctx: *Context) -> i32 {
+    // Without -e the first word is the pattern, as in every grep.
+    local texts = ctx.all("regexp")
+    local paths = ctx.all("file")
+    if texts.isEmpty() {
+        if paths.isEmpty() { return ctx.fail(Exit.Usage, "missing_argument", "a pattern is needed") }
+        texts.push(paths.remove(0))
+    }
+    local patterns = Vec<Regex>()
+    for p in texts {
+        local source = ctx.flag("ignore-case") ? format("(?i){}", p) : p.clone()
+        switch regexCompile(&source) {
+            case Result.Ok(re) { patterns.push(re) }
+            case Result.Err(e) { return ctx.fail(Exit.Usage, "bad_pattern", format("bad pattern `{}`: {}", p, &regexErrorText(e.kind))) }
+        }
+    }
+    if paths.isEmpty() { paths.push(String(ctx.flag("recursive") ? "." : "-")) }
+    local s = Search { ctx: ctx, patterns: &patterns, names: paths.length() > 1 || ctx.flag("recursive"), found: 0 }
+    for p in paths {
+        if p.equals("-") { searchText(&s, &String("(standard input)"), &stdin().readAll()) } else { searchPath(&s, p, true) }
+    }
+    return s.found > 0 ? 0 : 1
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local c = Cmd("grep", "Print the lines that match a pattern").version("1.0.0")
+    c.option("-e, --regexp <pattern>...", "A pattern; a line matches when one of them does")
+    c.option("-i, --ignore-case", "Upper and lower case are the same")
+    c.option("-v, --invert-match", "Print the lines that do not match")
+    c.option("-r, --recursive", "Search the files under each directory")
+    c.option("--include <glob>...", "With -r, only files with such a name")
+    c.option("-n, --line-number", "Print the line number")
+    c.option("-c, --count", "Print only the number of matching lines")
+    c.option("-l, --files-with-matches", "Print only the names of files with a match")
+    c.option("-q, --quiet", "Print nothing; the exit status tells")
+    c.option("-C, -<n>, --context <n>", "Print that many lines around each match").int().range(0, 1000).default("0")
+    c.atMostOne("count|files-with-matches|quiet")
+    c.arg("[file]...", "The pattern, unless -e gives it, and the files; `-` is standard input").file()
+    c.epilog("The exit status is 0 when a line matched, 1 when none did, and 2 for an error.")
+    c.example("grep -rn --include '*.xl' 'fn main' src", "Where the programs start")
+    c.readOnly().run(grep)
+    return c.main(argc, argv)
+}

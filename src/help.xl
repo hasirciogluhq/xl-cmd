@@ -1,0 +1,192 @@
+// The help text. `-h` is the short form: one summary per entry. `--help` adds the long texts and the help of each choice.
+from "std" import String, Vec, format
+from "arg" import Arg, Takes, Builtin, has
+from "cmd" import Cmd
+from "parse" import usageOf
+from "text" import Style, wrap, columns
+
+const NAME_COLUMN: usize = 30     // a longer name puts its help on the next line
+
+class Row {
+    name: String
+    help: String
+
+    fn init(self, name: String, help: String) {
+        self.name = name
+        self.help = help
+    }
+}
+
+class Section {
+    title: String
+    rows: Vec<Row>
+
+    fn init(self, title: String) {
+        self.title = title
+    }
+}
+
+/// The section `title`, made when there is none yet.
+fn section(all: *Vec<Section>, title: *String) -> *Section {
+    for s in *all {
+        if s.title.equals(title) { return s }
+    }
+    all.push(Section(title.clone()))
+    return all.last()
+}
+
+/// The names of an option that reach it from `cmd`: a short name another option took nearer to the command is left out.
+export fn optionNames(cmd: *Cmd, a: *Arg) -> String {
+    local out = String()
+    for s in a.shorts {
+        if firstWith(cmd, s, false) == a { out.append(format("{}-{}", separator(&out), s)) }
+    }
+    for s in a.singles { out.append(format("{}-{}", separator(&out), s)) }
+    // Only the first long name is shown; the others are aliases.
+    if !a.longs.isEmpty() {
+        // Long names line up under each other when an option has no short one.
+        if out.length() == 0 { out.append("    ") }
+        local gap = out.equals("    ") ? "" : separator(&out)
+        out.append(format(a.negatable ? "{}--[no-]{}" : "{}--{}", gap, a.longs.first()))
+    }
+    if a.digits { out.append(format("{}-<{}>", separator(&out), &a.valueName)) }
+    if a.plus { out.append(format("{}+<{}>", separator(&out), &a.valueName)) }
+    if !a.longs.isEmpty() || !a.shorts.isEmpty() || !a.singles.isEmpty() { out.append(a.valueText()) }
+    return out
+}
+
+fn separator(out: *String) -> str {
+    return out.length() == 0 ? "" : ", "
+}
+
+/// The option that answers to `name` on `cmd`.
+export fn firstWith(cmd: *Cmd, name: *String, long: bool) -> *Arg {
+    for o in cmd.reachable() {
+        if has(long ? &(*o).longs : &(*o).shorts, name.asStr()) { return *o }
+    }
+    return nil
+}
+
+/// The help of an entry with what else is worth knowing in brackets.
+fn describe(a: *Arg, long: bool) -> String {
+    local out = a.help.clone()
+    if a.deprecation.length() > 0 { out.append(format(" [deprecated: {}]", &a.deprecation)) }
+    local detailed = false
+    if !a.choiceList.isEmpty() {
+        local list = String()
+        for c, i in a.choiceList {
+            if c.help.length() > 0 { detailed = true }
+            if i > 0 { list.append(", ") }
+            list.append(&c.value)
+        }
+        if !(detailed && long) { out.append(format(" [one of: {}]", &list)) }
+    }
+    if !a.defaults.isEmpty() {
+        local list = String()
+        for d, i in a.defaults {
+            if i > 0 { list.append(", ") }
+            list.append(d)
+        }
+        out.append(format(" [default: {}]", &list))
+    }
+    if a.envName.length() > 0 { out.append(format(" [env: {}]", &a.envName)) }
+    if a.mandatory && !a.positional { out.append(" [required]") }
+    if long && a.details.length() > 0 { out.append(format("\n{}", &a.details)) }
+    if long && detailed {
+        local pad: usize = 0
+        for c in a.choiceList {
+            if columns(&c.value) > pad { pad = columns(&c.value) }
+        }
+        for c in a.choiceList { out.append(format("\n  {}{}{}", &c.value, &String(pad - columns(&c.value) + 2, b' '), &c.help)) }
+    }
+    return out
+}
+
+export fn helpText(cmd: *Cmd, long: bool, width: usize, style: Style) -> String {
+    local out = String()
+    local intro = long && cmd.details.length() > 0 ? &cmd.details : &cmd.about
+    if intro.length() > 0 {
+        wrap(&out, intro, 0, width)
+        out.append("\n\n")
+    }
+    if cmd.deprecation.length() > 0 { out.append(format("{} {}\n\n", &style.warning("Deprecated:"), &cmd.deprecation)) }
+    out.append(format("{} {}\n", &style.heading("Usage:"), &usageOf(cmd)))
+    if !cmd.aliases.isEmpty() {
+        out.append(format("{} ", &style.heading("Aliases:")))
+        for a, i in cmd.aliases { out.append(format(i > 0 ? ", {}" : "{}", a)) }
+        out.append("\n")
+    }
+
+    local all = Vec<Section>()
+    for p in cmd.args {
+        local a = *p
+        if !a.hidden { section(&all, &String("Arguments")).rows.push(Row(a.usageText(), describe(a, long))) }
+    }
+    for p in cmd.commands {
+        local c = *p
+        if c.hidden { continue }
+        local about = c.about.clone()
+        if c.deprecation.length() > 0 { about.append(" [deprecated]") }
+        section(&all, c.heading.length() > 0 ? &c.heading : &String("Commands")).rows.push(Row(c.name.clone(), about))
+    }
+    // The command's own options come before the ones it inherits and the ones the library adds.
+    for pass in 0..2 {
+        for p in cmd.reachable() {
+            local a = *p
+            local mine = has(&ownKeys(cmd), a.key.asStr()) && a.builtin == Builtin.No
+            if a.hidden || mine != (pass == 0) { continue }
+            local title = a.heading.length() > 0 ? a.heading.clone() : String(mine || cmd.parent == nil ? "Options" : "Global options")
+            section(&all, &title).rows.push(Row(optionNames(cmd, a), describe(a, long)))
+        }
+    }
+
+    local pad: usize = 0
+    for s in all {
+        for r in s.rows {
+            local w = columns(&r.name)
+            if w <= NAME_COLUMN && w > pad { pad = w }
+        }
+    }
+    for s in all {
+        out.append(format("\n{}\n", &style.heading(format("{}:", &s.title).asStr())))
+        for r in s.rows {
+            out.append(format("  {}", &style.name(&r.name)))
+            local w = columns(&r.name)
+            if r.help.length() == 0 {
+                out.append("\n")
+                continue
+            }
+            if w > pad {
+                out.append("\n")
+                out.append(String(pad + 4, b' '))
+            } else {
+                out.append(String(pad - w + 2, b' '))
+            }
+            wrap(&out, &r.help, pad + 4, width)
+            out.append("\n")
+        }
+    }
+
+    if !cmd.examples.isEmpty() {
+        out.append(format("\n{}\n", &style.heading("Examples:")))
+        for e in cmd.examples {
+            if e.help.length() > 0 { out.append(format("  {}\n", &style.dim(&format("# {}", &e.help)))) }
+            out.append(format("  {}\n", &e.line))
+        }
+    }
+    if cmd.footer.length() > 0 {
+        out.append("\n")
+        wrap(&out, &cmd.footer, 0, width)
+        out.append("\n")
+    }
+    if cmd.hasCommands() {
+        out.append(format("\n{}\n", &style.dim(&format("`{} <command> --help` describes a command.", &cmd.path()))))
+    }
+    return out
+}
+
+fn ownKeys(cmd: *Cmd) -> Vec<String> {
+    local out = Vec<String>()
+    for o in cmd.options { out.push((*o).key.clone()) }
+    return out
+}

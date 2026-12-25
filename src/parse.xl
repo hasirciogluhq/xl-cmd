@@ -1,0 +1,596 @@
+// The command line reader. It walks the words once, descending into subcommands as they come, and records every option
+// and argument in the `Context`. The rules are those of GNU getopt_long and of the large tools of today:
+//
+//   --name value, --name=value, -n value, -nvalue, -n=value, -abc (switches together), -vvv, --no-name, `--`
+//
+// - An option with a required value takes the next word whatever it looks like (`-m "-x"`); an optional value needs `=`,
+//   or the same word for a short name.
+// - `-5` and `-1.5` are values unless the command has an option for them.
+// - `-` alone is a value (standard input or output).
+// Reading stops at the first error. In lenient mode (completion) errors are skipped.
+// https://www.gnu.org/software/libc/manual/html_node/Argument-Syntax.html
+from "std" import String, Vec, Option, Result, Box, format, isDigit, toI64, fsReadAllString, files
+from "std/os/env" import list, lookup as envLookup
+from "arg" import Arg, Type, Takes, Builtin, has
+from "cmd" import Cmd, Rule, RuleSet
+from "context" import Context, Match, Source, Use
+from "problem" import Problem
+from "suggest" import closest
+from "value" import checkValue, parseBool
+
+export class Parser {
+    ctx: *Context
+    words: *Vec<String>
+    at: usize
+    lenient: bool
+    /// Which of the library's own options was given; it wins over every other result.
+    asked: Builtin
+    askedLong: bool
+    /// The option whose value is the word after the last one (completion).
+    pending: *Arg
+    /// Positional values, and how many of them came before `--`.
+    values: Vec<String>
+    dashAt: i64
+    verbatim: bool
+    external: bool
+    problem: Box<Problem>
+
+    fn init(self, ctx: *Context, words: *Vec<String>, lenient: bool) {
+        self.ctx = ctx
+        self.words = words
+        self.lenient = lenient
+        self.dashAt = -1
+    }
+
+    fn failed(self) -> bool {
+        return !self.problem.isEmpty()
+    }
+
+    fn fail(self, code: str, message: String, subject: str, hint: String) {
+        if self.lenient || self.failed() { return }
+        local p = Problem(code, message)
+        p.subject = String(subject)
+        p.hint = hint
+        self.problem.set(p)
+    }
+
+    /// Reads every word.
+    fn read(self) {
+        self.verbatim = self.ctx.cmd.verbatim
+        while self.at < self.words.length() && !self.failed() {
+            local w = self.words.get(self.at).clone()
+            self.at++
+            self.word(&w)
+        }
+    }
+
+    fn word(self, w: *String) {
+        local cmd = self.ctx.cmd
+        if self.verbatim || self.dashAt >= 0 {
+            self.value(w)
+            return
+        }
+        if w.equals("--") {
+            self.dashAt = self.values.length() as i64
+            return
+        }
+        if w.startsWith("--") {
+            self.longOption(w)
+            return
+        }
+        if w.length() > 1 && w.at(0) == b'-' {
+            self.shortOptions(w)
+            return
+        }
+        if w.length() > 1 && w.at(0) == b'+' {
+            for a in cmd.reachable() {
+                if (*a).plus {
+                    self.give(*a, w.slice(1, w.length() - 1))
+                    return
+                }
+            }
+        }
+        if self.values.isEmpty() {
+            local sub = cmd.find(w.asStr())
+            if sub != nil {
+                self.ctx.cmd = sub
+                self.verbatim = sub.verbatim
+                return
+            }
+            if cmd.otherHandler != nil && !self.lenient {
+                self.external = true
+                self.verbatim = true
+            } else if !cmd.commands.isEmpty() && cmd.args.isEmpty() {
+                self.unknownCommand(w)
+                return
+            }
+        }
+        self.value(w)
+    }
+
+    fn unknownCommand(self, w: *String) {
+        if self.lenient { return }
+        local cmd = self.ctx.cmd
+        local names = Vec<String>()
+        for c in cmd.commands {
+            if (*c).hidden { continue }
+            names.push((*c).name.clone())
+            for a in (*c).aliases { names.push(a.clone()) }
+        }
+        self.fail("unknown_command", format("`{}` has no command `{}`", &cmd.path(), w), w.asStr(), String())
+        self.suggest(w, &names, "")
+        self.hintOr(format("see `{} --help`", &cmd.path()))
+    }
+
+    /// Adds the names close to `w` to the current problem.
+    fn suggest(self, w: *String, names: *Vec<String>, dashes: str) {
+        local near = closest(w, names)
+        if near.isEmpty() { return }
+        local p = self.problem.get()
+        p.hint = format("did you mean `{}{}`?", dashes, near.first())
+        for n in near { p.candidates.push(format("{}{}", dashes, n)) }
+    }
+
+    fn hintOr(self, text: String) {
+        local p = self.problem.get()
+        if p.hint.length() == 0 { p.hint = text }
+    }
+
+    fn value(self, w: *String) {
+        self.values.push(w.clone())
+        local cmd = self.ctx.cmd
+        if cmd.optionsStop { self.verbatim = true }
+        // From the first word an argument with `raw` can take, nothing is an option any more; at least one word is read before that.
+        for a, i in cmd.args {
+            if (*a).verbatim && self.values.length() >= (i > 0 ? i : 1) { self.verbatim = true }
+        }
+    }
+
+    // ---- options
+
+    fn longOption(self, w: *String) {
+        local eq = w.find("=")
+        local name = eq < 0 ? w.slice(2, w.length() - 2) : w.slice(2, eq as usize - 2)
+        local value: Option<String> = Option.None
+        if eq >= 0 { value = Option.Some(w.slice(eq as usize + 1, w.length() - eq as usize - 1)) }
+        local all = self.ctx.cmd.reachable()
+        for o in all {
+            if has(&(*o).longs, name.asStr()) {
+                self.option(*o, value)
+                return
+            }
+        }
+        if name.startsWith("no-") {
+            local positive = name.slice(3, name.length() - 3)
+            for o in all {
+                if (*o).negatable && has(&(*o).longs, positive.asStr()) {
+                    if value.isSome() { self.noValue(w) } else { self.negate(*o) }
+                    return
+                }
+            }
+        }
+        if self.ctx.cmd.root().abbreviated && self.abbreviation(w, &name, value, &all) { return }
+        if self.lenient { return }
+        local names = Vec<String>()
+        for o in all {
+            if (*o).hidden { continue }
+            for l in (*o).longs { names.push(l.clone()) }
+        }
+        self.unknownOption(format("--{}", &name))
+        self.suggest(&name, &names, "--")
+        self.hintOr(format("see `{} --help`; to pass it as a value, write it after `--`", &self.ctx.cmd.path()))
+    }
+
+    fn unknownOption(self, shown: String) {
+        self.fail("unknown_option", format("`{}` has no option `{}`", &self.ctx.cmd.path(), &shown), shown.asStr(), String())
+    }
+
+    /// True when `name` is the beginning of a long name (or of the `no-` form of one) and the word has been handled.
+    fn abbreviation(self, w: *String, name: *String, value: Option<String>, all: *Vec<*Arg>) -> bool {
+        local found: *Arg = nil
+        local off = false
+        local names = Vec<String>()
+        for o in *all {
+            for l in (*o).longs {
+                for no in 0..((*o).negatable ? 2 : 1) {
+                    local full = no == 1 ? format("no-{}", l) : l.clone()
+                    if !full.startsWith(name.asStr()) { continue }
+                    names.push(format("--{}", &full))
+                    if found != nil && (found != *o || off != (no == 1)) {
+                        self.fail("ambiguous_option", format("`{}` is ambiguous", w), w.asStr(), format("it can be `{}` or `{}`", names.first(), names.last()))
+                        return true
+                    }
+                    found = *o
+                    off = no == 1
+                }
+            }
+        }
+        if found == nil { return false }
+        if !off {
+            self.option(found, value)
+        } else if value.isSome() {
+            self.noValue(w)
+        } else {
+            self.negate(found)
+        }
+        return true
+    }
+
+    fn noValue(self, shown: *String) {
+        self.fail("unexpected_value", format("`{}` takes no value", shown), shown.asStr(), String())
+    }
+
+    fn shortOptions(self, w: *String) {
+        local all = self.ctx.cmd.reachable()
+        // `-name`, `-name=value`: names of several letters with one dash go first, a whole word against a whole name.
+        local eq = w.find("=")
+        local whole = eq < 0 ? w.slice(1, w.length() - 1) : w.slice(1, eq as usize - 1)
+        for o in all {
+            if has(&(*o).singles, whole.asStr()) {
+                local value: Option<String> = Option.None
+                if eq >= 0 { value = Option.Some(w.slice(eq as usize + 1, w.length() - eq as usize - 1)) }
+                self.option(*o, value)
+                return
+            }
+        }
+        for i in 1..w.length() {
+            local letter = w.slice(i, 1)
+            local o: *Arg = nil
+            for a in all {
+                if has(&(*a).shorts, letter.asStr()) {
+                    o = *a
+                    break
+                }
+            }
+            if o == nil {
+                if i == 1 && (isDigit(w.at(1)) || w.at(1) == b'.') {
+                    self.number(w, &all)
+                    return
+                }
+                if !self.lenient {
+                    self.unknownOption(format("-{}", &letter))
+                    self.hintOr(format("see `{} --help`; to pass it as a value, write it after `--`", &self.ctx.cmd.path()))
+                }
+                return
+            }
+            local rest = w.slice(i + 1, w.length() - i - 1)
+            local assigned = rest.length() > 1 && rest.at(0) == b'='
+            if o.takes == Takes.Nothing && !assigned {
+                self.option(o, Option.None)
+                if self.failed() { return }
+                continue
+            }
+            // `-ofile` and `-o=file`; a lone `=` is the value itself (`cut -d=`).
+            if assigned { rest = rest.slice(1, rest.length() - 1) }
+            if rest.length() == 0 { self.option(o, Option.None) } else { self.option(o, Option.Some(rest)) }
+            return
+        }
+    }
+
+    /// `-5`: the option written `-<n>`, else a value.
+    fn number(self, w: *String, all: *Vec<*Arg>) {
+        local n = w.slice(1, w.length() - 1)
+        local parsed: i64 = 0
+        for o in *all {
+            if (*o).digits && toI64(&n, &parsed) {
+                self.give(*o, n)
+                return
+            }
+        }
+        self.value(w)
+    }
+
+    /// Records one use of `o`, with the value written in the same word if there is one.
+    fn option(self, o: *Arg, value: Option<String>) {
+        if o.builtin != Builtin.No && o.builtin != Builtin.Json && self.asked == Builtin.No {
+            self.asked = o.builtin
+            self.askedLong = self.words.get(self.at - 1).startsWith("--")
+        }
+        if o.takes == Takes.Nothing {
+            switch value {
+                case Option.None { self.turn(o, true, 1) }
+                case Option.Some(v) { self.assign(o, &v) }
+            }
+            return
+        }
+        switch value {
+            case Option.Some(v) { self.give(o, v) }
+            case Option.None {
+                if o.takes == Takes.Optional {
+                    self.give(o, o.implied.clone())
+                } else if self.at < self.words.length() {
+                    local next = self.words.get(self.at).clone()
+                    self.at++
+                    self.give(o, next)
+                } else {
+                    self.pending = o
+                    self.fail("missing_value", format("`{}` needs a value", &o.display()), o.display().asStr(), format("write `{}{}`", &o.display(), &o.valueText()))
+                }
+            }
+        }
+    }
+
+    /// `--switch=true`, `--count=3`.
+    fn assign(self, o: *Arg, v: *String) {
+        local n: i64 = 0
+        if o.counted && toI64(v, &n) && n >= 0 {
+            local m = self.ctx.record(o)
+            m.count = 0
+            self.turn(o, n > 0, n)
+            return
+        }
+        switch parseBool(v) {
+            case Option.Some(on) { self.turn(o, on, 1) }
+            case Option.None { self.noValue(&o.display()) }
+        }
+    }
+
+    fn turn(self, o: *Arg, on: bool, times: i64) {
+        local m = self.ctx.record(o)
+        m.on = on
+        m.count = on ? m.count + times : 0
+        m.source = Source.CommandLine
+        self.ctx.uses.push(Use(o.key.clone(), String(on ? "true" : "false")))
+    }
+
+    fn negate(self, o: *Arg) {
+        self.turn(o, false, 0)
+    }
+
+    /// Adds the value `v` to `o`; an option that is not repeated keeps the last one.
+    fn give(self, o: *Arg, v: String) {
+        self.ctx.uses.push(Use(o.key.clone(), v.clone()))
+        self.store(o, &v, Source.CommandLine)
+    }
+
+    fn store(self, o: *Arg, v: *String, source: Source) {
+        local m = self.ctx.record(o)
+        m.source = source
+        if !o.many { m.values.clear() }
+        if o.separator == 0 {
+            m.values.push(v.clone())
+            return
+        }
+        local by = String(1, o.separator)
+        for part in v.split(by.asStr()) { m.values.push(part.clone()) }
+    }
+
+    // ---- after the last word
+
+    /// Gives the positional values to the arguments. Required ones are served first, then optional ones from the left; a
+    /// repeated argument takes what is left, so `cp <src>... <dst>` works.
+    fn place(self) {
+        local cmd = self.ctx.cmd
+        self.ctx.words = self.values.clone()
+        if self.external || cmd.verbatim { return }
+        local tail: *Arg = nil
+        local need: usize = 0
+        for a in cmd.args {
+            if (*a).afterDash { tail = *a } else if (*a).mandatory { need++ }
+        }
+        local count = self.values.length()
+        if tail != nil && self.dashAt >= 0 {
+            count = self.dashAt as usize
+            for i in count..self.values.length() { self.give(tail, self.values.get(i).clone()) }
+        }
+        local spare: usize = count > need ? count - need : 0
+        local next: usize = 0
+        for p in cmd.args {
+            local a = *p
+            if a.afterDash { continue }
+            local n: usize = 0
+            if a.mandatory { n = 1 }
+            if a.many {
+                n += spare
+                spare = 0
+            } else if !a.mandatory && spare > 0 {
+                n = 1
+                spare--
+            }
+            for i in 0..n {
+                if next < count {
+                    self.give(a, self.values.get(next).clone())
+                    next++
+                }
+            }
+        }
+        if next < count {
+            local extra = self.values.get(next).clone()
+            self.fail("unexpected_argument", format("`{}` does not take the argument `{}`", &cmd.path(), &extra), extra.asStr(), format("see `{} --help`", &cmd.path()))
+        }
+    }
+
+    /// Fills in what the command line did not give: the environment, then the configuration, then the default.
+    fn complete(self) {
+        local env = list()
+        for p in self.ctx.cmd.known() {
+            local a = *p
+            if self.ctx.matchOf(a) != nil || a.builtin != Builtin.No { continue }
+            if a.envName.length() > 0 {
+                switch envLookup(&env, &a.envName) {
+                    case Option.Some(v) {
+                        // An empty variable counts as not set.
+                        if v.length() > 0 { self.fill(a, &v, Source.Environment) }
+                    }
+                    case Option.None { }
+                }
+            }
+            if self.ctx.matchOf(a) == nil { self.configured(a) }
+            if self.ctx.matchOf(a) == nil {
+                for d in a.defaults { self.fill(a, d, Source.Default) }
+            }
+        }
+    }
+
+    fn configured(self, a: *Arg) {
+        local c = self.ctx.cmd
+        while c != nil {
+            if c.configHook != nil {
+                local hook = c.configHook
+                switch hook(self.ctx, &a.key) {
+                    case Option.Some(v) {
+                        self.fill(a, &v, Source.Config)
+                        return
+                    }
+                    case Option.None { }
+                }
+            }
+            c = c.parent
+        }
+    }
+
+    fn fill(self, a: *Arg, v: *String, source: Source) {
+        if a.takes != Takes.Nothing {
+            self.store(a, v, source)
+            return
+        }
+        local m = self.ctx.record(a)
+        local n: i64 = 0
+        m.source = source
+        if a.counted && toI64(v, &n) {
+            m.count = n
+            m.on = n > 0
+            return
+        }
+        switch parseBool(v) {
+            case Option.Some(on) {
+                m.on = on
+                m.count = on ? 1 : 0
+            }
+            case Option.None {
+                self.fail("invalid_value", format("invalid value `{}` for `{}`: expected true or false", v, &a.display()), a.display().asStr(), String())
+            }
+        }
+    }
+
+    /// The rules that need every value: types, required ones, and the relations between options.
+    fn check(self) {
+        local ctx = self.ctx
+        if self.external || ctx.cmd.verbatim { return }
+        for m in ctx.matches {
+            for v in m.values {
+                switch checkValue(m.arg, v) {
+                    case Option.Some(p) {
+                        if m.source == Source.Environment { p.message.append(format(" (from the environment variable {})", &m.arg.envName)) }
+                        if m.source == Source.Config { p.message.append(" (from the configuration)") }
+                        self.problem.set(p)
+                        return
+                    }
+                    case Option.None { }
+                }
+            }
+        }
+        local missing = Vec<String>()
+        for a in ctx.cmd.known() {
+            // The arguments of a command above this one were not asked for.
+            if (*a).positional && !own(ctx.cmd, *a) { continue }
+            if (*a).mandatory && ctx.matchOf(*a) == nil { missing.push((*a).display()) }
+        }
+        if !missing.isEmpty() {
+            local list = String()
+            for m, i in missing { list.append(format(i > 0 ? ", `{}`" : "`{}`", m)) }
+            self.fail("missing_argument", format("`{}` needs {}", &ctx.cmd.path(), &list), missing.first().asStr(), format("usage: {}", &usageOf(ctx.cmd)))
+            return
+        }
+        for m in ctx.matches {
+            if m.source != Source.CommandLine { continue }
+            for n in m.arg.conflictNames {
+                if self.given(n) { self.together(&m.arg.display(), &self.nameOf(n)) }
+            }
+            for n in m.arg.requireNames {
+                if !ctx.has(n.asStr()) { self.fail("missing_argument", format("`{}` also needs `{}`", &m.arg.display(), &self.nameOf(n)), self.nameOf(n).asStr(), String()) }
+            }
+        }
+        local c = ctx.cmd
+        while c != nil {
+            for r in c.rules { self.checkRule(r) }
+            c = c.parent
+        }
+    }
+
+    fn together(self, a: *String, b: *String) {
+        self.fail("conflicting_options", format("`{}` cannot be used together with `{}`", a, b), a.asStr(), String("give only one of them"))
+    }
+
+    fn given(self, name: *String) -> bool {
+        local m = self.ctx.match(name.asStr())
+        return m != nil && m.source == Source.CommandLine
+    }
+
+    fn nameOf(self, name: *String) -> String {
+        local a = self.ctx.lookup(name.asStr())
+        return a == nil ? name.clone() : a.display()
+    }
+
+    fn checkRule(self, r: *RuleSet) {
+        local list = String()
+        local on = Vec<String>()
+        local off = Vec<String>()
+        for n, i in r.names {
+            list.append(format(i > 0 ? ", `{}`" : "`{}`", &self.nameOf(n)))
+            // A default does not count as given, a value from the environment or the configuration does.
+            local source = self.ctx.source(n.asStr())
+            if source != Source.None && source != Source.Default { on.push(self.nameOf(n)) } else { off.push(self.nameOf(n)) }
+        }
+        if on.length() > 1 && (r.rule == Rule.AtMostOne || r.rule == Rule.ExactlyOne) { self.together(on.get(0), on.get(1)) }
+        if on.isEmpty() && (r.rule == Rule.ExactlyOne || r.rule == Rule.AtLeastOne) {
+            self.fail("missing_argument", format("`{}` needs one of {}", &self.ctx.cmd.path(), &list), off.first().asStr(), String())
+        }
+        if r.rule == Rule.Together && !on.isEmpty() && !off.isEmpty() {
+            self.fail("missing_argument", format("`{}` also needs `{}`", on.first(), off.first()), off.first().asStr(), String())
+        }
+    }
+}
+
+fn own(cmd: *Cmd, a: *Arg) -> bool {
+    for x in cmd.args {
+        if *x == a { return true }
+    }
+    return false
+}
+
+/// `git clone [options] <repo> [dir]`
+export fn usageOf(cmd: *Cmd) -> String {
+    local out = cmd.path()
+    for o in cmd.options {
+        if (*o).mandatory && !(*o).hidden { out.append(format(" {}{}", &(*o).display(), &(*o).valueText())) }
+    }
+    if hasOptional(cmd) { out.append(" [options]") }
+    if cmd.hasCommands() { out.append(cmd.handler != nil ? " [command]" : " <command>") }
+    for a in cmd.args {
+        if !(*a).hidden { out.append(format(" {}", &(*a).usageText())) }
+    }
+    return out
+}
+
+fn hasOptional(cmd: *Cmd) -> bool {
+    for o in cmd.reachable() {
+        if !(*o).mandatory && !(*o).hidden { return true }
+    }
+    return false
+}
+
+/// Replaces each `@file` by the lines of the file; empty lines are skipped. `@@x` is the word `@x`.
+export fn expandFiles(words: *Vec<String>) -> Result<Vec<String>, Problem> {
+    local out = Vec<String>()
+    for w in *words {
+        if !w.startsWith("@") || w.length() == 1 {
+            out.push(w.clone())
+            continue
+        }
+        local path = w.slice(1, w.length() - 1)
+        if path.startsWith("@") {
+            out.push(path)
+            continue
+        }
+        if !files.exists(&path) {
+            local p = Problem("missing_file", format("cannot read the argument file `{}`", &path))
+            p.subject = w.clone()
+            return Result.Err(p)
+        }
+        for line in fsReadAllString(path.cstr()).lines() {
+            if line.trim().length() > 0 { out.push(line.trim()) }
+        }
+    }
+    return Result.Ok(out)
+}

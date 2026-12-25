@@ -1,0 +1,39 @@
+// What a completer function gets and fills: `cmd.option("--branch <name>", "...").complete(branches)`.
+from "std" import String, Vec
+from "context" import Context
+
+export class Candidate {
+    value: String
+    help: String
+
+    fn init(self, value: String, help: String) {
+        self.value = value
+        self.help = help
+    }
+}
+
+export class Completion {
+    /// The command line so far; values are read with `ctx.get` as in a handler, and are not checked.
+    ctx: *Context
+    /// The beginning of the word; candidates that do not start with it are dropped later.
+    prefix: String
+    items: Vec<Candidate>
+    wantFiles: bool
+    wantDirs: bool
+    extensions: Vec<String>
+
+    fn init(self, ctx: *Context, prefix: String) {
+        self.ctx = ctx
+        self.prefix = prefix
+    }
+
+    fn add(self, value: str) { self.items.push(Candidate(String(value), String())) }
+    fn add(self, value: *String) { self.items.push(Candidate(value.clone(), String())) }
+    fn add(self, value: str, help: str) { self.items.push(Candidate(String(value), String(help))) }
+    fn add(self, value: *String, help: *String) { self.items.push(Candidate(value.clone(), help.clone())) }
+
+    /// Lets the shell complete file names too.
+    fn files(self) { self.wantFiles = true }
+    /// Lets the shell complete directories too.
+    fn dirs(self) { self.wantDirs = true }
+}

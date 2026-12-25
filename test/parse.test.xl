@@ -1,0 +1,383 @@
+// The command line reader: every way to write an option, the arguments, the types and the rules between options.
+from "std" import String, Vec, Option, format
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectEqStr, expect
+from "../src" import Cmd, Context, Exit, Captured, Source, parseDuration, parseSize
+
+/// Prints what it was given: `key=value` per use, then the words.
+fn show(ctx: *Context) -> i32 {
+    for u in ctx.uses { ctx.print(format("{}={};", &u.key, &u.value)) }
+    return 0
+}
+
+fn tool() -> *Cmd {
+    local c := new Cmd("tool", "A test")
+    c.option("-v, --verbose", "").count().global()
+    c.option("-o, --output <file>", "")
+    c.option("-n, --lines <n>", "").int().range(0, 100)
+    c.option("-q", "")
+    c.option("--color [when]", "").choices("auto|always|never").implies("always")
+    c.option("--[no-]pager", "")
+    c.option("-e, --env <K=V>...", "").pair()
+    c.option("--tag <t>", "").split(b',')
+    c.arg("[file]...", "")
+    c.run(show)
+    return c
+}
+
+fn out(t: *T, c: *Cmd, line: str, want: str) {
+    local r = c.capture(line)
+    expectEqStr(t, r.out.asStr(), want)
+    expectEqStr(t, r.err.asStr(), "")
+    expectEq(t, r.exit as i64, 0)
+}
+
+/// The error of `line` holds `want`, and nothing was printed to standard output.
+fn bad(t: *T, c: *Cmd, line: str, want: str) {
+    local r = c.capture(line)
+    expectEq(t, r.exit as i64, 2)
+    expectEqStr(t, r.out.asStr(), "")
+    if !r.err.contains(want) { expectEqStr(t, r.err.asStr(), want) }
+}
+
+fn spellings(t: *T) {
+    local c = tool()
+    out(t, c, "-o a", "output=a;")
+    out(t, c, "-oa", "output=a;")
+    out(t, c, "-o=a", "output=a;")
+    out(t, c, "-o=", "output==;")
+    out(t, c, "--output a", "output=a;")
+    out(t, c, "--output=a", "output=a;")
+    out(t, c, "--output=", "output=;")
+    out(t, c, "--output=a=b", "output=a=b;")
+    out(t, c, "-qvoa", "q=true;verbose=true;output=a;")
+    out(t, c, "-o -x", "output=-x;")
+    out(t, c, "-o --", "output=--;")
+    out(t, c, "--output \"a b\"", "output=a b;")
+    out(t, c, "--color", "color=always;")
+    out(t, c, "--color=never", "color=never;")
+    out(t, c, "--color never", "color=always;file=never;")
+    out(t, c, "--pager", "pager=true;")
+    out(t, c, "--no-pager", "pager=false;")
+    out(t, c, "--verbose=3", "verbose=true;")
+    out(t, c, "-q=false", "q=false;")
+    delete c
+}
+
+fn arguments(t: *T) {
+    local c = tool()
+    out(t, c, "a -q b", "q=true;file=a;file=b;")
+    out(t, c, "-- -q --x", "file=-q;file=--x;")
+    out(t, c, "-", "file=-;")
+    out(t, c, "-5 -1.5", "file=-5;file=-1.5;")
+    out(t, c, "\"\"", "file=;")
+    delete c
+
+    local cp = Cmd("cp", "")
+    cp.arg("<src>...", "")
+    cp.arg("<dst>", "")
+    cp.run(show)
+    out(t, &cp, "a b c", "src=a;src=b;dst=c;")
+    out(t, &cp, "a b", "src=a;dst=b;")
+    bad(t, &cp, "a", "`cp` needs `<dst>`")
+    bad(t, &cp, "", "needs `<src>`, `<dst>`")
+
+    local ln = Cmd("ln", "")
+    ln.arg("<target>", "")
+    ln.arg("[link]", "")
+    ln.run(show)
+    out(t, &ln, "a", "target=a;")
+    bad(t, &ln, "a b c", "does not take the argument `c`")
+}
+
+fn values(t: *T) {
+    local c = Cmd("tool", "")
+    c.option("-v, --verbose", "").count()
+    c.option("--[no-]pager", "").default("true")
+    c.option("-n <n>", "").int().default("7")
+    c.option("-e, --env <K=V>...", "").pair()
+    c.option("--tag <t>", "").split(b',')
+    c.option("--wait <time>", "").duration()
+    c.option("--mem <size>", "").size()
+    c.option("--ratio <r>", "").float()
+    c.option("--on <b>", "").bool()
+    c.run(|ctx: *Context| {
+        ctx.print(format("{} {} {} ", ctx.count("verbose"), ctx.flag("pager"), ctx.int("n")))
+        for p in ctx.pairs("env") { ctx.print(format("{}:{} ", &p.key, &p.value)) }
+        for v in ctx.all("tag") { ctx.print(format("<{}>", v)) }
+        ctx.print(format(" {} {} {} {}", ctx.duration("wait"), ctx.size("mem"), ctx.float("ratio"), ctx.bool("on")))
+        return 0
+    })
+    out(t, &c, "", "0 true 7  0 0 0.0 false")
+    out(t, &c, "-vv -v --no-pager -n -3 -e A=1 -e B=x=y --tag a,b --tag c", "3 false -3 A:1 B:x=y <a><b><c> 0 0 0.0 false")
+    out(t, &c, "--verbose=5 --wait 1h30m --mem 1.5k --ratio 0.25 --on yes", "5 true 7  5400000 1536 0.25 true")
+}
+
+fn units(t: *T) {
+    expectEq(t, parseDuration(&String("500ms")).unwrap(), 500)
+    expectEq(t, parseDuration(&String("30")).unwrap(), 30000)
+    expectEq(t, parseDuration(&String("2d")).unwrap(), 172800000)
+    expect(t, parseDuration(&String("1h30")).isNone(), "1h30 is not a duration")
+    expect(t, parseDuration(&String("")).isNone(), "empty is not a duration")
+    expect(t, parseDuration(&String("-1s")).isNone(), "negative is not a duration")
+    expectEq(t, parseSize(&String("64k")).unwrap(), 65536)
+    expectEq(t, parseSize(&String("1MB")).unwrap(), 1000000)
+    expectEq(t, parseSize(&String("2GiB")).unwrap(), 2147483648)
+    expect(t, parseSize(&String("2x")).isNone(), "2x is not a size")
+    expect(t, parseSize(&String("k")).isNone(), "k is not a size")
+}
+
+fn mistakes(t: *T) {
+    local c = tool()
+    bad(t, c, "--outptu a", "did you mean `--output`?")
+    bad(t, c, "--zzz", "`tool` has no option `--zzz`")
+    bad(t, c, "-qz", "has no option `-z`")
+    bad(t, c, "-o", "`--output` needs a value")
+    bad(t, c, "--lines x", "expected a whole number")
+    bad(t, c, "--lines 101", "must be from 0 to 100")
+    bad(t, c, "--color=blue", "expected one of auto, always, never")
+    bad(t, c, "--pager=maybe", "`--pager` takes no value")
+    bad(t, c, "--env novalue", "expected key=value")
+    delete c
+}
+
+fn rules(t: *T) {
+    local c = Cmd("tool", "")
+    c.option("--json", "").conflicts("yaml")
+    c.option("--yaml", "")
+    c.option("--user <u>", "")
+    c.option("--password <p>", "").needs("user")
+    c.option("--file <f>", "")
+    c.option("--url <u>", "")
+    c.exactlyOne("file|url")
+    c.run(show)
+    out(t, &c, "--file a --json", "file=a;json=true;")
+    bad(t, &c, "--file a --json --yaml", "`--json` cannot be used together with `--yaml`")
+    bad(t, &c, "--file a --password x", "`--password` also needs `--user`")
+    bad(t, &c, "", "needs one of `--file`, `--url`")
+    bad(t, &c, "--file a --url b", "cannot be used together")
+}
+
+fn required(t: *T) {
+    local c = Cmd("tool", "")
+    c.option("--token <t>", "").required()
+    c.run(show)
+    bad(t, &c, "", "`tool` needs `--token`")
+    out(t, &c, "--token x", "token=x;")
+}
+
+fn commands(t: *T) {
+    local c = Cmd("git", "")
+    c.option("-C <dir>", "")
+    c.option("-v, --verbose", "").global()
+    local remote = c.command("remote", "").alias("r").run(show)
+    local add = remote.command("add", "").run(|ctx: *Context| {
+        ctx.print(format("{} {} {}", &ctx.get("C"), &ctx.get("name"), ctx.flag("verbose")))
+        return 0
+    })
+    add.option("-v <x>", "Hides the global short name")
+    add.arg("<name>", "")
+    local stash = c.command("stash", "").run(show)
+    stash.arg("[what]", "")
+    stash.command("pop", "").run(|ctx: *Context| {
+        ctx.print("pop")
+        return 0
+    })
+    out(t, &c, "-C x remote add o --verbose", "x o true")
+    out(t, &c, "r add o -v 1", " o false")
+    out(t, &c, "remote", "")
+    out(t, &c, "stash pop", "pop")
+    out(t, &c, "stash other", "what=other;")
+    bad(t, &c, "remtoe", "did you mean `remote`?")
+    bad(t, &c, "remote add o -C x", "`git remote add` has no option `-C`")
+    bad(t, &c, "", "Usage: git")
+}
+
+fn passing(t: *T) {
+    // docker run: options end at the image; everything after it belongs to the container.
+    local docker = Cmd("docker", "")
+    local run = docker.command("run", "").run(show)
+    run.option("-i", "")
+    run.option("-t", "")
+    run.arg("<image>", "")
+    run.arg("[command]...", "").raw()
+    out(t, &docker, "run -it alpine ls -i --help -- x", "i=true;t=true;image=alpine;command=ls;command=-i;command=--help;command=--;command=x;")
+
+    // kubectl exec: only `--` ends the options.
+    local exec = docker.command("exec", "").run(show)
+    exec.option("-i", "")
+    exec.arg("<pod>", "")
+    exec.arg("[command]...", "").last()
+    out(t, &docker, "exec p -i -- ls -i", "i=true;command=ls;command=-i;pod=p;")
+    bad(t, &docker, "exec p ls", "does not take the argument `ls`")
+}
+
+fn posix(t: *T) {
+    local env = Cmd("env", "")
+    env.optionsFirst().run(show)
+    env.option("-i", "")
+    env.arg("[word]...", "")
+    out(t, &env, "-i a -i", "i=true;word=a;word=-i;")
+
+    // A raw command sees every word; a command that is not defined goes to `other`.
+    local git = Cmd("git", "")
+    git.command("raw", "").raw().run(|ctx: *Context| {
+        for w in ctx.words { ctx.print(format("[{}]", w)) }
+        return 0
+    })
+    git.other(|ctx: *Context| {
+        ctx.print("other:")
+        for w in ctx.words { ctx.print(format("[{}]", w)) }
+        return 9
+    })
+    out(t, &git, "raw --help -x -- y", "[--help][-x][--][y]")
+    local r = git.capture("lfs pull --all")
+    expectEqStr(t, r.out.asStr(), "other:[lfs][pull][--all]")
+    expectEq(t, r.exit as i64, 9)
+}
+
+fn spelledLikeOldTools(t: *T) {
+    local find = Cmd("find", "")
+    find.option("-name <pattern>", "")
+    find.option("-print0", "")
+    find.option("-n", "")
+    find.arg("[path]...", "")
+    find.run(show)
+    out(t, &find, ". -name *.c -print0 -n", "name=*.c;print0=true;n=true;path=.;")
+    out(t, &find, "-name=x", "name=x;")
+
+    local head = Cmd("head", "")
+    head.option("-n, -<n>, --lines <n>", "").int().default("10")
+    head.run(|ctx: *Context| {
+        ctx.print(format("{}", ctx.int("lines")))
+        return 0
+    })
+    out(t, &head, "-5", "5")
+    out(t, &head, "-n 6", "6")
+    out(t, &head, "", "10")
+    bad(t, &head, "-5x", "does not take the argument `-5x`")
+
+    local cargo = Cmd("cargo", "")
+    cargo.option("+<toolchain>", "")
+    cargo.command("build", "").run(show)
+    out(t, &cargo, "+nightly build", "toolchain=nightly;")
+}
+
+fn abbreviated(t: *T) {
+    local c = Cmd("tool", "")
+    c.abbreviations().run(show)
+    c.option("--verbose", "")
+    c.option("--version-check", "")
+    c.option("--output <f>", "")
+    c.option("--[no-]cache", "")
+    out(t, &c, "--out x --verb", "output=x;verbose=true;")
+    out(t, &c, "--ca --no-c", "cache=true;cache=false;")
+    bad(t, &c, "--ver", "`--ver` is ambiguous")
+}
+
+fn hooks(t: *T) {
+    local c = Cmd("tool", "")
+    c.before(|ctx: *Context| {
+        ctx.print("1")
+        return 0
+    })
+    c.after(|ctx: *Context, code: i32| {
+        ctx.print("4")
+        return code + 1
+    })
+    local sub = c.command("sub", "").before(|ctx: *Context| {
+        ctx.print("2")
+        return 0
+    })
+    sub.run(|ctx: *Context| {
+        ctx.print("3")
+        return 6
+    })
+    local r = c.capture("sub")
+    expectEqStr(t, r.out.asStr(), "1234")
+    expectEq(t, r.exit as i64, 7)
+}
+
+fn configured(t: *T) {
+    local c = Cmd("tool", "")
+    c.option("--name <n>", "").default("d")
+    c.option("--level <n>", "").int()
+    c.option("--debug", "")
+    c.config(|ctx: *Context, key: *String| {
+        local none: Option<String> = Option.None
+        if key.equals("name") { return Option.Some(String("from-file")) }
+        if key.equals("debug") { return Option.Some(String("true")) }
+        return none
+    })
+    c.run(|ctx: *Context| {
+        ctx.print(format("{} {} {}", &ctx.get("name"), ctx.flag("debug"), ctx.source("name") == Source.Config))
+        return 0
+    })
+    out(t, &c, "", "from-file true true")
+    out(t, &c, "--name x", "x true false")
+}
+
+struct State { total: i64 }
+
+fn state(t: *T) {
+    local c = Cmd("tool", "")
+    c.option("-n <n>", "").int()
+    c.run(|ctx: *Context| {
+        local s = ctx.state as *State
+        s.total += ctx.int("n")
+        return 0
+    })
+    local s = State { total: 1 }
+    c.capture("-n 2", &s as *void)
+    c.capture("-n 4", &s as *void)
+    expectEq(t, s.total, 7)
+}
+
+fn failing(t: *T) {
+    local c = Cmd("tool", "")
+    c.json()
+    c.option("-y, --yes", "")
+    c.command("get", "").run(|ctx: *Context| {
+        ctx.hint("run `tool list`")
+        return ctx.fail(Exit.NotFound, "no_such_item", "no item `x`")
+    })
+    c.command("busy", "").run(|ctx: *Context| ctx.fail(Exit.Unavailable, "down", "down"))
+    c.command("rm", "").run(|ctx: *Context| {
+        if !ctx.confirm("Delete it?") { return ctx.refused() }
+        ctx.print("deleted")
+        return 0
+    })
+    local r = c.capture("get")
+    expectEq(t, r.exit as i64, 3)
+    expectEqStr(t, r.err.asStr(), "error: no item `x`\nhint: run `tool list`\n")
+    r = c.capture("get --json")
+    expectEqStr(t, r.err.asStr(), "{\"error\":{\"code\":\"no_such_item\",\"message\":\"no item `x`\",\"hint\":\"run `tool list`\",\"exit\":3,\"retryable\":false,\"command\":\"tool get\"}}\n")
+    r = c.capture("busy --json")
+    expect(t, r.err.contains("\"exit\":6,\"retryable\":true"), "unavailable is retryable")
+    r = c.capture("rm")
+    expectEq(t, r.exit as i64, 2)
+    expect(t, r.err.contains("pass --yes to confirm"), "the hint names --yes")
+    r = c.capture("--yes rm")
+    expectEqStr(t, r.out.asStr(), "deleted")
+}
+
+@entry fn main() -> i32 {
+    local s: Suite
+    suiteInit(&s)
+    test(&s, "every way to write an option", spellings)
+    test(&s, "positional arguments", arguments)
+    test(&s, "typed values", values)
+    test(&s, "durations and sizes", units)
+    test(&s, "mistakes get a useful error", mistakes)
+    test(&s, "rules between options", rules)
+    test(&s, "required options", required)
+    test(&s, "subcommands and global options", commands)
+    test(&s, "words for another program", passing)
+    test(&s, "options first, raw and undefined commands", posix)
+    test(&s, "single-dash names, numbers and plus words", spelledLikeOldTools)
+    test(&s, "abbreviated names", abbreviated)
+    test(&s, "hooks", hooks)
+    test(&s, "configuration values", configured)
+    test(&s, "program state", state)
+    test(&s, "errors and confirmation", failing)
+    return suiteRun(&s)
+}

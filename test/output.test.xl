@@ -1,0 +1,139 @@
+// What the library prints itself: help, the version, the schema, and the answers to a completion script.
+from "std" import String, jsonValid, jsonPointerGet, view
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectEqStr, expect
+from "../src" import Cmd, Context, Completion
+
+fn nothing(ctx: *Context) -> i32 { return 0 }
+
+/// Offers the branches of the repository named by `-C`.
+fn branches(c: *Completion) {
+    c.add("main", "the default\nbranch")
+    c.add("maint")
+    if c.ctx.get("C").length() > 0 { c.add(&c.ctx.get("C")) }
+}
+
+fn tool() -> *Cmd {
+    local c := new Cmd("tool", "Does things")
+    c.version("1.2.3").json()
+    c.option("-C <dir>", "Where to run").dir()
+    local get = c.command("get", "Get a thing").alias("g").long("Get a thing\nand print it.").run(nothing)
+    get.option("-f, --format <f>", "The format").choice("text", "for people").choice("json", "for programs").default("text").env("TOOL_FORMAT")
+    get.option("--color [when]", "Colors").choices("auto|always|never").implies("always")
+    get.option("--tag <t>", "Tags").split(b',').choices("red|green")
+    get.option("--rc <file>", "Settings").file("yml|yaml")
+    get.option("--old", "Old").deprecated("use --new")
+    get.option("--secret", "Not shown").hide()
+    get.arg("<branch>", "The branch").complete(branches)
+    get.arg("[path]...", "Files").file()
+    get.example("tool get main", "The usual")
+    get.readOnly()
+    c.command("ghost", "Not shown").hide().run(nothing)
+    c.command("rm", "Remove a thing").destructive().run(nothing)
+    return c
+}
+
+fn help(t: *T) {
+    local c = tool()
+    local r = c.capture("get --help")
+    expectEq(t, r.exit as i64, 0)
+    expectEqStr(t, r.err.asStr(), "")
+    for want in [
+        "Get a thing\nand print it.\n\nUsage: tool get [options] <branch> [path]...\nAliases: g\n\nArguments:\n",
+        "  -f, --format <f>     The format [default: text] [env: TOOL_FORMAT]\n                         text  for people\n                         json  for programs\n",
+        "      --color[=when]   Colors [one of: auto, always, never]\n",
+        "[deprecated: use --new]",
+        "\nGlobal options:\n      --json           Print",
+        "\nExamples:\n  # The usual\n  tool get main\n"
+    ] {
+        if !r.out.contains(*want) { expectEqStr(t, r.out.asStr(), *want) }
+    }
+    expect(t, !r.out.contains("secret"), "a hidden option is not shown")
+    r = c.capture("get -h")
+    expect(t, r.out.contains("[one of: text, json]") && !r.out.contains("for people"), "-h is the short form")
+    expectEqStr(t, c.capture("help get").out.asStr(), c.capture("get --help").out.asStr())
+    expectEqStr(t, c.capture("--help get").out.asStr(), c.capture("get --help").out.asStr())
+    expect(t, !c.capture("--help").out.contains("ghost"), "a hidden command is not shown")
+    expectEqStr(t, c.capture("--version").out.asStr(), "tool 1.2.3\n")
+    delete c
+}
+
+/// The text at the JSON Pointer `at`.
+fn expectAt(t: *T, text: *String, at: str, want: str) {
+    local span = jsonPointerGet(text, &String(at))
+    expectEqStr(t, view(text.asStr(), span.at, span.end - span.at), want)
+}
+
+fn schema(t: *T) {
+    local c = tool()
+    local all = c.capture("--schema").out.clone()
+    expect(t, jsonValid(&all), "the schema is JSON")
+    expectAt(t, &all, "/name", "\"tool\"")
+    expectAt(t, &all, "/exitCodes/3/name", "\"not_found\"")
+    expectAt(t, &all, "/command/commands/0/arguments/0/required", "true")
+    expectAt(t, &all, "/command/commands/0/options/0/flags", "[\"--format\",\"-f\"]")
+    expectAt(t, &all, "/command/commands/0/options/0/default", "[\"text\"]")
+    expectAt(t, &all, "/command/commands/0/options/1/valueWhenOmitted", "\"always\"")
+    expectAt(t, &all, "/command/commands/0/readOnly", "true")
+    expectAt(t, &all, "/command/commands/1/destructive", "true")
+    expect(t, !all.contains("secret") && !all.contains("ghost"), "hidden entries are left out")
+    local one = c.capture("get --schema").out.clone()
+    expectAt(t, &one, "/command/path", "\"tool get\"")
+    local brief = c.capture("--schema=brief").out.clone()
+    expect(t, jsonValid(&brief) && !brief.contains("options"), "brief has no options")
+    delete c
+}
+
+fn completion(t: *T) {
+    local c = tool()
+    expectEqStr(t, c.capture("__complete bash 0 \"\"").out.asStr(), "get\tGet a thing\nrm\tRemove a thing\nhelp\tShow the help of a command\ncompletion\tPrint the completion script of a shell\n:0\n")
+    expectEqStr(t, c.capture("__complete bash 0 g").out.asStr(), "get\tGet a thing\n:0\n")
+    // The shell dropped the empty word at the end.
+    expectEqStr(t, c.capture("__complete powershell 1 get").out.asStr(), "main\tthe default\nmaint\n:0\n")
+    expectEqStr(t, c.capture("__complete bash 3 -C mars get ma").out.asStr(), "main\tthe default\nmaint\nmars\n:0\n")
+    expectEqStr(t, c.capture("__complete bash 1 -C \"\"").out.asStr(), ":4\n")
+    expectEqStr(t, c.capture("__complete bash 1 get --form").out.asStr(), "--format\tThe format\n:0\n")
+    expectEqStr(t, c.capture("__complete bash 1 get --col").out.asStr(), "--color=\tColors\n:1\n")
+    expectEqStr(t, c.capture("__complete bash 2 get -f \"\"").out.asStr(), "text\tfor people\njson\tfor programs\n:0\n")
+    expectEqStr(t, c.capture("__complete bash 1 get --color=a").out.asStr(), "--color=auto\n--color=always\n:0\n")
+    expectEqStr(t, c.capture("__complete bash 2 get --tag red,g").out.asStr(), "red,green\n:0\n")
+    expectEqStr(t, c.capture("__complete bash 2 get --rc \"\"").out.asStr(), ":2 yml yaml\n")
+    expectEqStr(t, c.capture("__complete bash 2 get main \"\"").out.asStr(), ":2\n")
+    expectEqStr(t, c.capture("__complete bash 2 get -- -").out.asStr(), ":0\n")
+    delete c
+}
+
+fn scripts(t: *T) {
+    local c = tool()
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        local line = String("completion ")
+        line.append(*shell)
+        local r = c.capture(line.asStr())
+        expectEq(t, r.exit as i64, 0)
+        expect(t, r.out.contains("tool") && !r.out.contains("@NAME@") && !r.out.contains("@FN@"), "the name is filled in")
+    }
+    expectEq(t, c.capture("completion tcsh").exit as i64, 2)
+    local one := new Cmd("one", "")
+    one.run(nothing)
+    expect(t, one.capture("--completion bash").out.contains("complete -F _one_complete one"), "a program without commands has an option for it")
+    delete one
+    delete c
+}
+
+fn long(t: *T) {
+    local c = Cmd("tool", "")
+    c.run(nothing)
+    c.option("--word", "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen")
+    local r = c.capture("--help")
+    for line in r.out.lines() { expect(t, line.length() <= 120, "a line is wrapped") }
+}
+
+@entry fn main() -> i32 {
+    local s: Suite
+    suiteInit(&s)
+    test(&s, "help", help)
+    test(&s, "schema", schema)
+    test(&s, "completion", completion)
+    test(&s, "completion scripts", scripts)
+    test(&s, "wrapping", long)
+    return suiteRun(&s)
+}

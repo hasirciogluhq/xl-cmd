@@ -1,0 +1,89 @@
+// The command surface of git: options before the command, optional values, counted and negated switches, a command that is
+// also a group (`stash`, `remote`), words after `--`, and unknown commands handed to `git-<name>` on PATH. The handlers
+// print what they would do.
+//
+//   git -C repo log -3 --color=never -- src
+//   git remote add origin https://example.com/x.git
+from "std" import String, Vec, Option, format
+from "std/os/process" import Command, ProcessError
+from "../src" import Cmd, Context, Exit
+
+/// `clone: depth=1 repo=...`, every option and argument in the order it was given.
+fn show(ctx: *Context) -> i32 {
+    ctx.print(format("{}:", &ctx.cmd.path()))
+    for u in ctx.uses { ctx.print(format(" {}={}", &u.key, &u.value)) }
+    ctx.print("\n")
+    return 0
+}
+
+fn commit(ctx: *Context) -> i32 {
+    local text = String()
+    for m in ctx.all("message") {
+        if text.length() > 0 { text.append("\n\n") }
+        text.append(m)
+    }
+    ctx.println(format("[{}{}] {}", ctx.flag("amend") ? "amended" : "new", ctx.flag("verify") ? "" : ", no hooks", &text))
+    return 0
+}
+
+fn external(ctx: *Context) -> i32 {
+    local program = format("git-{}", ctx.words.get(0))
+    local c = Command(program.clone())
+    for w, i in ctx.words {
+        if i > 0 { c.arg(w.clone()) }
+    }
+    switch c.run() {
+        case Option.None { return c.status.code }
+        case Option.Some(e) {
+            ctx.hint("see `git --help`")
+            return ctx.fail(Exit.Usage, "unknown_command", format("`{}` is not a git command and there is no `{}` on PATH", ctx.words.get(0), &program))
+        }
+    }
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local git = Cmd("git", "The stupid content tracker").version("2.52.0").abbreviations().other(external)
+    git.option("-C <path>", "Run as if started in that directory").dir()
+    git.option("-c <name=value>...", "Set a configuration value for this run").pair()
+    git.option("--[no-]pager", "Send long output to a pager").default("true")
+
+    local clone = git.command("clone", "Copy a repository into a new directory").group("Start a working area").run(show)
+    clone.option("--depth <n>", "Copy only the newest commits").int().range(1, 2147483647)
+    clone.option("-b, --branch <name>", "Check out this branch")
+    clone.option("--bare", "Make a repository without a working tree")
+    clone.arg("<repo>", "The URL or path to copy")
+    clone.arg("[dir]", "The new directory").dir()
+
+    local add = git.command("add", "Add file contents to the index").group("Work on the current change").run(show)
+    add.option("-A, --all", "Add every change")
+    add.option("-p, --patch", "Choose the parts one by one")
+    add.arg("[path]...", "What to add").file()
+
+    local c = git.command("commit", "Record changes").group("Work on the current change").run(commit)
+    c.option("-m, --message <text>...", "The message; each one is a paragraph").required()
+    c.option("-a, --all", "Include every changed file")
+    c.option("--amend", "Replace the last commit")
+    c.option("--[no-]verify", "Run the commit hooks").default("true")
+    c.example("git commit -am 'fix: typo'", "Everything that changed, with a message")
+
+    local log = git.command("log", "Show the history").group("Examine the history").readOnly().run(show)
+    log.option("-n, -<n>, --max-count <n>", "Show at most n commits").int()
+    log.option("--oneline", "One line for each commit")
+    log.option("--color [when]", "Color the output").choices("auto|always|never").implies("always").default("auto")
+    log.option("--since <date>", "Only newer commits")
+    log.arg("[range]", "The commits, such as `main..topic`")
+    log.arg("[path]...", "Only commits that touch these paths").last()
+
+    local remote = git.command("remote", "Manage the other repositories").group("Collaborate").run(show)
+    remote.option("-v, --verbose", "Show the URLs")
+    local radd = remote.command("add", "Add a remote").run(show)
+    radd.option("-f, --fetch", "Fetch from it at once")
+    radd.arg("<name>", "The name")
+    radd.arg("<url>", "The URL")
+    remote.command("remove", "Remove a remote").alias("rm").destructive().run(show).arg("<name>", "The name")
+
+    local stash = git.command("stash", "Put changes aside").group("Work on the current change").run(show)
+    stash.command("pop", "Bring the last changes back").run(show)
+    stash.command("list", "List what was put aside").readOnly().run(show)
+    return git.main(argc, argv)
+}

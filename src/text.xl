@@ -1,0 +1,89 @@
+// Text for a terminal: whether to color, how wide to write, wrapping and padding.
+from "std" import String, Vec, Option, files, toI64, charCount
+from "std/os/env" import get
+
+/// The value of an environment variable, empty when it is not set.
+export fn variable(name: str) -> String {
+    return get(&String(name)).unwrapOr(String())
+}
+
+/// True when escape sequences may be written to `fd`: the rules of https://no-color.org and https://force-color.org, then a
+/// terminal that is not TERM=dumb. On Windows the console must accept them (`enableEscapes`).
+export fn colorful(fd: i32) -> bool {
+    if variable("NO_COLOR").length() > 0 { return false }
+    if variable("FORCE_COLOR").length() > 0 { return true }
+    if !files.isTerminal(fd) || variable("TERM").equals("dumb") { return false }
+#if os == "windows"
+    return files.enableEscapes(fd)
+#else
+    return true
+#endif
+}
+
+/// The width help is wrapped to: COLUMNS when a shell exports it, else 100, kept between 40 and 120.
+export fn lineWidth() -> usize {
+    local n: i64 = 0
+    if !toI64(&variable("COLUMNS"), &n) || n <= 0 { return 100 }
+    if n < 40 { return 40 }
+    return n > 120 ? 120 : n as usize
+}
+
+/// The columns `s` takes, one per code point.
+export fn columns(s: *String) -> usize {
+    local n = charCount(s)
+    return n < 0 ? s.length() : n as usize
+}
+
+/// Colors for one output; every function returns its text unchanged when they are off.
+export struct Style { on: bool }
+
+impl Style {
+    fn paint(self, codes: str, s: *String) -> String {
+        if !self.on || s.length() == 0 { return s.clone() }
+        local out = String("\x1b[")
+        out.append(codes)
+        out.append("m")
+        out.append(s)
+        out.append("\x1b[0m")
+        return out
+    }
+
+    fn heading(self, s: str) -> String { return self.paint("1;4", &String(s)) }
+    fn name(self, s: *String) -> String { return self.paint("1;36", s) }
+    fn dim(self, s: *String) -> String { return self.paint("2", s) }
+    fn error(self, s: str) -> String { return self.paint("1;31", &String(s)) }
+    fn warning(self, s: str) -> String { return self.paint("1;33", &String(s)) }
+    fn hint(self, s: str) -> String { return self.paint("1;32", &String(s)) }
+}
+
+/// Appends `text` to `out` in lines of at most `width` columns, every line after the first indented by `indent` spaces. The
+/// text starts at column `indent`. Its own line breaks are kept, and so are lines that start with a space (code, lists).
+export fn wrap(out: *String, text: *String, indent: usize, width: usize) {
+    local room: usize = width > indent + 20 ? width - indent : 20
+    for line, n in text.split("\n") {
+        if n > 0 { breakLine(out, line.length() > 0 ? indent : 0) }
+        if line.startsWith(" ") {
+            out.append(line)
+            continue
+        }
+        local used: usize = 0
+        for word in line.splitAsciiWhitespace() {
+            local w = columns(word)
+            if used > 0 && used + 1 + w > room {
+                breakLine(out, indent)
+                used = 0
+            }
+            if used > 0 {
+                out.push(b' ')
+                used++
+            }
+            out.append(word)
+            used += w
+        }
+    }
+}
+
+fn breakLine(out: *String, indent: usize) {
+    out.push(b'\n')
+    out.append(String(indent, b' '))
+}

@@ -1,0 +1,209 @@
+// The completion scripts. Each one hands the words of the line to `program __complete` (complete.xl) and offers what comes
+// back; file names are completed by the shell itself, which knows `~`, variables and quoting. `@NAME@` is the program's
+// name, `@FN@` the same as a shell identifier.
+from "std" import String, Option, isAlnum
+
+// COMP_WORDS splits at `=` and `:` (COMP_WORDBREAKS), so the words are glued together again by looking at the blanks in
+// COMP_LINE. Readline replaces only `$2`, the part after the last break, so the part before it is cut off the candidates.
+// Works with Bash 3.2 (macOS), which has no `compopt` and no `mapfile`.
+// https://www.gnu.org/software/bash/manual/html_node/Programmable-Completion.html
+fn bash() -> String {
+    return joined([
+        "# bash completion for @NAME@",
+        "_@FN@_complete() {",
+        "    local rest=${COMP_LINE:0:COMP_POINT} word gap i n=-1 line value flags=0 pre cur ext",
+        "    local -a words=() out=()",
+        "    for ((i = 0; i <= COMP_CWORD; i++)); do",
+        "        word=${COMP_WORDS[i]}",
+        "        gap=${rest%%[![:space:]]*}",
+        "        rest=${rest#\"$gap\"}",
+        "        [ ${#word} -gt ${#rest} ] && word=$rest",
+        "        rest=${rest#\"$word\"}",
+        "        if ((n < 0)) || [ -n \"$gap\" ]; then n=$((n + 1)); words[n]=$word; else words[n]=${words[n]}$word; fi",
+        "    done",
+        "    for ((i = 1; i <= n; i++)); do",
+        "        word=${words[i]}",
+        "        case $word in",
+        "            \\\"*) word=${word#\\\"}; word=${word%\\\"} ;;",
+        "            \\'*) word=${word#\\'}; word=${word%\\'} ;;",
+        "        esac",
+        "        words[i]=$word",
+        "    done",
+        "    cur=${words[n]}",
+        "    pre=${cur%\"$2\"}",
+        "    COMPREPLY=()",
+        "    while IFS= read -r line; do",
+        "        case $line in",
+        "            :*) flags=${line#:} ;;",
+        "            *) value=${line%%$'\\t'*}; out+=(\"${value#\"$pre\"}\") ;;",
+        "        esac",
+        "    done < <(\"${words[0]/#\\~/$HOME}\" __complete bash $((n - 1)) \"${words[@]:1}\" 2>/dev/null)",
+        "    ext=${flags#* }; [ \"$ext\" = \"$flags\" ] && ext=",
+        "    flags=${flags%% *}",
+        "    if ((flags & 2)); then",
+        "        compopt -o filenames 2>/dev/null",
+        "        if [ -n \"$ext\" ]; then",
+        "            for value in $ext; do",
+        "                while IFS= read -r line; do out+=(\"$line\"); done < <(compgen -f -X \"!*.$value\" -- \"$2\")",
+        "            done",
+        "            while IFS= read -r line; do out+=(\"$line\"); done < <(compgen -d -- \"$2\")",
+        "        else",
+        "            while IFS= read -r line; do out+=(\"$line\"); done < <(compgen -f -- \"$2\")",
+        "        fi",
+        "    elif ((flags & 4)); then",
+        "        compopt -o filenames 2>/dev/null",
+        "        while IFS= read -r line; do out+=(\"$line\"); done < <(compgen -d -- \"$2\")",
+        "    else",
+        "        for i in \"${!out[@]}\"; do out[i]=$(printf '%q' \"${out[i]}\"); done",
+        "    fi",
+        "    ((flags & 1)) && compopt -o nospace 2>/dev/null",
+        "    COMPREPLY=(\"${out[@]}\")",
+        "}",
+        "complete -F _@FN@_complete @NAME@",
+    ][..])
+}
+
+// https://zsh.sourceforge.io/Doc/Release/Completion-System.html
+fn zsh() -> String {
+    return joined([
+        "#compdef @NAME@",
+        "_@FN@() {",
+        "    local line value help flags=0 ext",
+        "    local -a plain described tight lines exts",
+        "    lines=(\"${(@f)$(${(Q)~words[1]} __complete zsh $((CURRENT - 2)) \"${(@Q)words[2,CURRENT]}\" 2>/dev/null)}\")",
+        "    for line in \"${lines[@]}\"; do",
+        "        if [[ $line == :* ]]; then flags=${line#:}; continue; fi",
+        "        value=${line%%$'\\t'*}",
+        "        help=",
+        "        [[ $line == *$'\\t'* ]] && help=${line#*$'\\t'}",
+        "        value=${value//:/\\\\:}",
+        "        if [[ $value == *= ]]; then tight+=(\"$value${help:+:$help}\"); else described+=(\"$value${help:+:$help}\"); fi",
+        "    done",
+        "    [[ $flags == *' '* ]] && exts=(${=flags#* })",
+        "    flags=${flags%% *}",
+        "    (( $#tight )) && _describe -t values '@NAME@' tight -S ''",
+        "    (( $#described )) && _describe -t values '@NAME@' described",
+        "    if (( flags & 6 )); then",
+        "        compset -P '--*='",
+        "        if (( flags & 4 )); then",
+        "            _files -/",
+        "        elif (( $#exts )); then",
+        "            _files -g \"*.(${(j:|:)exts})\"",
+        "        else",
+        "            _files",
+        "        fi",
+        "    fi",
+        "}",
+        "if [ \"$funcstack[1]\" = \"_@FN@\" ]; then _@FN@ \"$@\"; else compdef _@FN@ @NAME@; fi",
+    ][..])
+}
+
+// https://fishshell.com/docs/current/completions.html
+fn fish() -> String {
+    return joined([
+        "# fish completion for @NAME@",
+        "function __@FN@_complete",
+        "    set -l words (commandline -opc)",
+        "    set -l program $words[1]",
+        "    set -e words[1]",
+        "    set -l current (commandline -ct | string unescape)",
+        "    set -l flags 0",
+        "    set -l exts",
+        "    for line in ($program __complete fish (count $words) $words \"$current\" 2>/dev/null)",
+        "        if string match -q ':*' -- $line",
+        "            set -l parts (string split ' ' -- (string sub -s 2 -- $line))",
+        "            set flags $parts[1]",
+        "            set -e parts[1]",
+        "            set exts $parts",
+        "        else",
+        "            printf '%s\\n' $line",
+        "        end",
+        "    end",
+        "    set -l head (string match -r -- '^--[^=]*=' $current)",
+        "    set -l rest (string replace -r -- '^--[^=]*=' '' $current)",
+        "    if test (math \"bitand($flags, 4)\") -ne 0",
+        "        for path in (__fish_complete_directories \"$rest\" '')",
+        "            printf '%s%s\\n' \"$head\" $path",
+        "        end",
+        "    else if test (math \"bitand($flags, 2)\") -ne 0",
+        "        for path in (__fish_complete_path \"$rest\")",
+        "            set -l name (string split \\t -- $path)[1]",
+        "            if test (count $exts) -gt 0; and not string match -q '*/' -- $name; and not string match -qr -- '\\.('(string join '|' $exts)')$' $name",
+        "                continue",
+        "            end",
+        "            printf '%s%s\\n' \"$head\" $path",
+        "        end",
+        "    end",
+        "end",
+        "complete -c @NAME@ -e",
+        "complete -c @NAME@ -f -a '(__@FN@_complete)'",
+    ][..])
+}
+
+// Windows PowerShell and PowerShell before 7.3 drop an empty argument of a program, so the index says where the cursor is.
+// https://learn.microsoft.com/powershell/module/microsoft.powershell.core/register-argumentcompleter
+fn powershell() -> String {
+    return joined([
+        "# PowerShell completion for @NAME@",
+        "Register-ArgumentCompleter -Native -CommandName '@NAME@', '@NAME@.exe' -ScriptBlock {",
+        "    param($wordToComplete, $commandAst, $cursorPosition)",
+        "    $words = @($commandAst.CommandElements | Where-Object { $_.Extent.StartOffset -lt $cursorPosition } | ForEach-Object {",
+        "        if ($_ -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $_.Value } else { $_.Extent.Text }",
+        "    })",
+        "    $program = $words[0]",
+        "    $rest = @($words | Select-Object -Skip 1)",
+        "    if ($wordToComplete -eq '') { $index = $rest.Count } else { $index = $rest.Count - 1 }",
+        "    $flags = 0",
+        "    $exts = @()",
+        "    $head = ''",
+        "    $path = $wordToComplete",
+        "    if ($wordToComplete -match '^(--[^=]*=)(.*)$') { $head = $Matches[1]; $path = $Matches[2] }",
+        "    & $program __complete powershell $index @rest 2>$null | ForEach-Object {",
+        "        if ($_.StartsWith(':')) {",
+        "            $parts = $_.Substring(1).Split(' ')",
+        "            $flags = [int]$parts[0]",
+        "            $exts = @($parts | Select-Object -Skip 1)",
+        "        } else {",
+        "            $value, $help = $_.Split(\"`t\", 2)",
+        "            if (-not $help) { $help = $value }",
+        "            $text = $value",
+        "            if ($value -match '[\\s''\"`$;&|(){}]') { $text = \"'\" + $value.Replace(\"'\", \"''\") + \"'\" }",
+        "            [System.Management.Automation.CompletionResult]::new($text, $value, 'ParameterValue', $help)",
+        "        }",
+        "    }",
+        "    if ($flags -band 6) {",
+        "        [System.Management.Automation.CompletionCompleters]::CompleteFilename($path) | Where-Object {",
+        "            if ($_.ResultType -eq 'ProviderContainer') { return $true }",
+        "            if ($flags -band 4) { return $false }",
+        "            $file = $_.ListItemText",
+        "            $exts.Count -eq 0 -or ($exts | Where-Object { $file.EndsWith(\".$_\") })",
+        "        } | ForEach-Object {",
+        "            [System.Management.Automation.CompletionResult]::new($head + $_.CompletionText, $_.ListItemText, $_.ResultType, $_.ToolTip)",
+        "        }",
+        "    }",
+        "}",
+    ][..])
+}
+
+/// The lines, each with a line break: xlang has no string literal over several lines.
+fn joined(lines: []str) -> String {
+    local out = String()
+    for l in lines {
+        out.append(*l)
+        out.push(b'\n')
+    }
+    return out
+}
+
+/// The script of `shell` for the program `name`; None for a shell that is not supported.
+export fn shellScript(shell: *String, name: *String) -> Option<String> {
+    local ident = String()
+    for i in 0..name.length() { ident.push(isAlnum(name.at(i)) ? name.at(i) : b'_') }
+    local text = String()
+    if shell.equals("bash") { text = bash() }
+    if shell.equals("zsh") { text = zsh() }
+    if shell.equals("fish") { text = fish() }
+    if shell.equals("powershell") || shell.equals("pwsh") { text = powershell() }
+    if text.length() == 0 { return Option.None }
+    return Option.Some(text.replaceAll("@FN@", ident.asStr()).replaceAll("@NAME@", name.asStr()))
+}

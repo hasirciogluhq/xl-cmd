@@ -1,0 +1,163 @@
+// The value types: checking a text against its `Arg`, and converting it.
+from "std" import String, Vec, Option, Result, format, toI64, toF64, toU64, files, isDigit, view
+from "arg" import Arg, Type
+from "problem" import Problem
+
+/// The milliseconds of `500ms`, `30s`, `1h30m`, `2d`; a plain number is seconds. None when it is not a duration.
+export fn parseDuration(text: *String) -> Option<i64> {
+    local s = text.asStr()
+    local total: f64 = 0.0
+    local i: usize = 0
+    if s.len == 0 { return Option.None }
+    while i < s.len {
+        local start = i
+        while i < s.len && (isDigit(s[i]) || s[i] == b'.') { i++ }
+        local number: f64 = 0.0
+        if !toF64(&text.slice(start, i - start), &number) { return Option.None }
+        local unitAt = i
+        while i < s.len && !isDigit(s[i]) && s[i] != b'.' { i++ }
+        local unit = view(s, unitAt, i - unitAt)
+        local scale: f64 = 0.0
+        if unit == "ms" { scale = 1.0 }
+        if unit == "s" || (unit == "" && start == 0) { scale = 1000.0 }
+        if unit == "m" { scale = 60000.0 }
+        if unit == "h" { scale = 3600000.0 }
+        if unit == "d" { scale = 86400000.0 }
+        if unit == "w" { scale = 604800000.0 }
+        if scale == 0.0 { return Option.None }
+        total += number * scale
+    }
+    if total > 9.0e18 { return Option.None }
+    return Option.Some((total + 0.5) as i64)
+}
+
+/// The bytes of `512`, `64k`, `1.5MB`, `2GiB`. None when it is not a size.
+export fn parseSize(text: *String) -> Option<i64> {
+    local s = text.asStr()
+    local i: usize = 0
+    while i < s.len && (isDigit(s[i]) || s[i] == b'.') { i++ }
+    local number: f64 = 0.0
+    if !toF64(&text.slice(0, i), &number) { return Option.None }
+    local lower = text.slice(i, s.len - i).toLowerAscii()
+    local unit = lower.asStr()
+    local base: f64 = 1024.0
+    // `kB` is a decimal unit; `k` and `KiB` are binary ones.
+    if unit.len == 2 && unit[1] == b'b' { base = 1000.0 }
+    if unit.len > 3 || (unit.len == 2 && unit[1] != b'b') || (unit.len == 3 && (unit[1] != b'i' || unit[2] != b'b')) { return Option.None }
+    local power = 0
+    if unit.len > 0 && unit != "b" {
+        if unit[0] == b'k' { power = 1 }
+        if unit[0] == b'm' { power = 2 }
+        if unit[0] == b'g' { power = 3 }
+        if unit[0] == b't' { power = 4 }
+        if unit[0] == b'p' { power = 5 }
+        if power == 0 { return Option.None }
+    }
+    for i in 0..power { number *= base }
+    if number > 9.0e18 { return Option.None }
+    return Option.Some((number + 0.5) as i64)
+}
+
+/// `true` and `false` as people write them; None for anything else.
+export fn parseBool(text: *String) -> Option<bool> {
+    local lower = text.toLowerAscii()
+    local s = lower.asStr()
+    if s == "true" || s == "1" || s == "yes" || s == "on" { return Option.Some(true) }
+    if s == "false" || s == "0" || s == "no" || s == "off" { return Option.Some(false) }
+    return Option.None
+}
+
+/// The word messages and the schema use for a type.
+export fn typeName(t: Type) -> str {
+    switch t {
+        case Type.Text { return "string" }
+        case Type.Int { return "integer" }
+        case Type.Float { return "number" }
+        case Type.Bool { return "boolean" }
+        case Type.File { return "file" }
+        case Type.Dir { return "directory" }
+        case Type.Duration { return "duration" }
+        case Type.Size { return "size" }
+        default { return "key=value" }
+    }
+}
+
+fn wrong(a: *Arg, value: *String, why: String, hint: str) -> Option<Problem> {
+    local p = Problem("invalid_value", format("invalid value `{}` for `{}`: {}", value, &a.display(), &why))
+    p.subject = a.display()
+    p.hint = String(hint)
+    return Option.Some(p)
+}
+
+/// None when `value` is a valid value of `a`.
+export fn checkValue(a: *Arg, value: *String) -> Option<Problem> {
+    if !a.choiceList.isEmpty() {
+        local all = Vec<String>()
+        for c in a.choiceList {
+            if c.value.equals(value) { return Option.None }
+            all.push(c.value.clone())
+        }
+        local list = String()
+        for c, i in all { list.append(format(i > 0 ? ", {}" : "{}", c)) }
+        local p = Problem("invalid_value", format("invalid value `{}` for `{}`: expected one of {}", value, &a.display(), &list))
+        p.subject = a.display()
+        p.candidates = all
+        return Option.Some(p)
+    }
+    local number: i64 = 0
+    local real: f64 = 0.0
+    local measured = false
+    switch a.kind {
+        case Type.Text { }
+        case Type.Int {
+            if !toI64(value, &number) { return wrong(a, value, String("expected a whole number"), "") }
+            measured = true
+        }
+        case Type.Float {
+            if !toF64(value, &real) { return wrong(a, value, String("expected a number"), "") }
+        }
+        case Type.Bool {
+            if parseBool(value).isNone() { return wrong(a, value, String("expected true or false"), "") }
+        }
+        case Type.Duration {
+            switch parseDuration(value) {
+                case Option.Some(ms) { number = ms }
+                case Option.None { return wrong(a, value, String("expected a duration"), "write it like `500ms`, `30s` or `1h30m`") }
+            }
+            measured = true
+        }
+        case Type.Size {
+            switch parseSize(value) {
+                case Option.Some(n) { number = n }
+                case Option.None { return wrong(a, value, String("expected a size"), "write it like `512`, `64k`, `1.5MB` or `2GiB`") }
+            }
+            measured = true
+        }
+        case Type.Pair {
+            if value.find("=") < 1 { return wrong(a, value, String("expected key=value"), "") }
+        }
+        case Type.File, Type.Dir {
+            // `-` is standard input or output by convention and is never looked up.
+            if a.mustExist && !value.equals("-") {
+                if !files.exists(value) { return missing(a, value, "no such file or directory") }
+                if a.kind == Type.Dir && !files.isDir(value) { return missing(a, value, "not a directory") }
+                if a.kind == Type.File && files.isDir(value) { return missing(a, value, "is a directory") }
+            }
+        }
+    }
+    if measured && a.hasRange && (number < a.lo || number > a.hi) {
+        return wrong(a, value, format("must be from {} to {}", a.lo, a.hi), "")
+    }
+    if a.validator != nil {
+        local check = a.validator
+        switch check(value) {
+            case Option.Some(why) { return wrong(a, value, why, "") }
+            case Option.None { }
+        }
+    }
+    return Option.None
+}
+
+fn missing(a: *Arg, value: *String, why: str) -> Option<Problem> {
+    return wrong(a, value, String(why), "")
+}

@@ -1,0 +1,148 @@
+// Completion. The shell script (shells.xl) calls `program __complete <shell> <index> words...`: the words typed so far
+// without the program name, and the index of the one the cursor is in (it is missing when it is empty and the shell drops
+// empty arguments). The answer is one candidate per line, `value` or `value<TAB>help`, and a last line that starts with `:`:
+//
+//   :<number>[ ext...]      the sum of 1 no space after the candidate, 2 complete files, 4 complete directories,
+//                           then the extensions to offer files of
+from "std" import String, Vec, format, toI64
+from "arg" import Arg, Type, Takes, has
+from "cmd" import Cmd
+from "completion" import Completion
+from "context" import Context
+from "help" import firstWith
+from "parse" import Parser
+
+const NO_SPACE: i64 = 1
+const FILES: i64 = 2
+const DIRS: i64 = 4
+
+export fn completeWords(root: *Cmd, given: *Vec<String>, state: *void) -> String {
+    local index: i64 = 0
+    toI64(given.get(2), &index)
+    local before = Vec<String>()
+    local current = String()
+    for w, i in *given {
+        if i < 3 { continue }
+        if (i as i64) - 3 < index { before.push(w.clone()) }
+        if (i as i64) - 3 == index { current = w.clone() }
+    }
+    local ctx = Context(root, state)
+    ctx.captured = true
+    local parser = Parser(&ctx, &before, true)
+    parser.read()
+    local cmd = ctx.cmd
+    local plain = !parser.verbatim && parser.dashAt < 0
+
+    local head = String()          // `--name=` in front of the value being completed
+    local target: *Arg = parser.pending
+    local options = false
+    if target == nil && plain && current.startsWith("-") {
+        local eq = current.find("=")
+        options = eq < 0
+        if eq > 2 && current.startsWith("--") { target = firstWith(cmd, &current.slice(2, eq as usize - 2), true) }
+        if eq >= 0 && target == nil { return String(":0\n") }
+        if eq >= 0 {
+            head = current.slice(0, eq as usize + 1)
+            current = current.slice(eq as usize + 1, current.length() - eq as usize - 1)
+        }
+    }
+    local c = Completion(&ctx, current.clone())
+    local flags: i64 = 0
+    if options {
+        offerOptions(&c, &ctx)
+        for i in c.items {
+            if i.value.endsWith("=") && i.value.startsWith(current.asStr()) { flags = NO_SPACE }
+        }
+    } else if target != nil {
+        // A list (`--tag a,b`) completes its last part.
+        if target.separator != 0 {
+            local cut = current.findLast(String(1, target.separator).asStr())
+            if cut >= 0 {
+                head.append(current.slice(0, cut as usize + 1))
+                current = current.slice(cut as usize + 1, current.length() - cut as usize - 1)
+                c.prefix = current.clone()
+            }
+        }
+        offerValues(&c, target)
+    } else {
+        if plain && parser.values.isEmpty() {
+            for s in cmd.commands {
+                if !(*s).hidden { c.add(&(*s).name, &(*s).about) }
+            }
+        }
+        local slot = slotOf(cmd, &parser)
+        if slot != nil {
+            parser.place()
+            offerValues(&c, slot)
+        }
+    }
+
+    local out = String()
+    for i in c.items {
+        if !i.value.startsWith(current.asStr()) { continue }
+        out.append(&head)
+        out.append(oneLine(&i.value))
+        if i.help.length() > 0 { out.append(format("\t{}", &oneLine(&i.help))) }
+        out.append("\n")
+    }
+    if c.wantFiles { flags += FILES }
+    if c.wantDirs { flags += DIRS }
+    out.append(format(":{}", flags))
+    for e in c.extensions { out.append(format(" {}", e)) }
+    out.append("\n")
+    return out
+}
+
+/// The first line, without tabs: one candidate is one line of the answer.
+fn oneLine(s: *String) -> String {
+    return s.split("\n").first().replaceAll("\t", " ")
+}
+
+/// The argument the next positional value belongs to.
+fn slotOf(cmd: *Cmd, parser: *Parser) -> *Arg {
+    local at = parser.values.length()
+    for a in cmd.args {
+        if (*a).afterDash {
+            if parser.dashAt >= 0 { return *a }
+            continue
+        }
+        if parser.dashAt >= 0 && !cmd.args.isEmpty() && (*cmd.args.last()).afterDash { continue }
+        if (*a).many || at == 0 { return *a }
+        at--
+    }
+    return nil
+}
+
+fn offerOptions(c: *Completion, ctx: *Context) {
+    for p in ctx.cmd.reachable() {
+        local a = *p
+        // An option that was given and cannot be repeated is not offered again.
+        if a.hidden || (ctx.matchOf(a) != nil && !a.many && !a.counted) { continue }
+        // Long names say more; a short one is offered only when it is the only one.
+        if !a.longs.isEmpty() {
+            c.add(&format(a.takes == Takes.Optional ? "--{}=" : "--{}", a.longs.first()), &a.help)
+            if a.negatable { c.add(&format("--no-{}", a.longs.first()), &a.help) }
+        } else if !a.singles.isEmpty() {
+            c.add(&format("-{}", a.singles.first()), &a.help)
+        } else if !a.shorts.isEmpty() {
+            c.add(&format("-{}", a.shorts.first()), &a.help)
+        }
+    }
+}
+
+fn offerValues(c: *Completion, a: *Arg) {
+    for v in a.choiceList { c.add(&v.value, &v.help) }
+    if a.kind == Type.Bool {
+        c.add("true")
+        c.add("false")
+    }
+    if a.kind == Type.File {
+        c.files()
+        for e in a.extensions { c.extensions.push(e.clone()) }
+    }
+    if a.kind == Type.Dir { c.dirs() }
+    if a.completer != nil {
+        local f = a.completer
+        f(c)
+    }
+}

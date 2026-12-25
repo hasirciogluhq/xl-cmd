@@ -1,0 +1,69 @@
+// Mistakes in the definition of a command tree. They are found on every start, whatever the user typed, so the first run of
+// a new program shows them; a tree of a few hundred commands is checked in well under a millisecond.
+from "std" import String, Vec, format
+from "arg" import Arg, Takes, has
+from "cmd" import Cmd
+from "problem" import misuse
+
+export fn checkTree(cmd: *Cmd) {
+    local path = cmd.path()
+    for o, i in cmd.options {
+        for k in 0..i { clash(&path, *o, *cmd.options.get(k)) }
+        if !(*o).implied.equals("") && (*o).takes != Takes.Optional { misuse(format("`{}`: `implies` needs an optional value, written `[value]`, on `{}`", &path, &(*o).display())) }
+        relations(cmd, *o)
+    }
+    local optional = false
+    local repeated = false
+    for p, i in cmd.args {
+        local a = *p
+        for k in 0..i {
+            if (*cmd.args.get(k)).key.equals(&a.key) { misuse(format("`{}` has two arguments named `{}`", &path, &a.key)) }
+        }
+        for o in cmd.options {
+            if (*o).named(a.key.asStr()) { misuse(format("`{}` has an option and an argument named `{}`", &path, &a.key)) }
+        }
+        if (a.verbatim || a.afterDash) && i + 1 != cmd.args.length() { misuse(format("`{}`: only the last argument can be `raw` or `last`, not `{}`", &path, &a.key)) }
+        if a.many && repeated && !a.afterDash { misuse(format("`{}` has two repeated arguments; it is not clear where the first ends", &path)) }
+        if a.mandatory && optional && !a.afterDash { misuse(format("`{}`: the required argument `{}` stands after an optional one", &path, &a.key)) }
+        if !a.mandatory { optional = true }
+        if a.many { repeated = true }
+        relations(cmd, a)
+    }
+    for r in cmd.rules {
+        for n in r.names { exists(cmd, n) }
+    }
+    for c, i in cmd.commands {
+        for k in 0..i {
+            local other = *cmd.commands.get(k)
+            if (*c).name.equals(&other.name) || has(&other.aliases, (*c).name.asStr()) || shared(&(*c).aliases, &other.aliases) || has(&(*c).aliases, other.name.asStr()) {
+                misuse(format("`{}` has two commands named `{}`", &path, &(*c).name))
+            }
+        }
+        checkTree(*c)
+    }
+}
+
+fn shared(a: *Vec<String>, b: *Vec<String>) -> bool {
+    for x in *a {
+        if has(b, x.asStr()) { return true }
+    }
+    return false
+}
+
+fn clash(path: *String, a: *Arg, b: *Arg) {
+    if shared(&a.longs, &b.longs) || shared(&a.singles, &b.singles) || shared(&a.shorts, &b.shorts) || a.key.equals(&b.key) {
+        misuse(format("`{}` has two options with a name of `{}`", path, &a.display()))
+    }
+}
+
+fn relations(cmd: *Cmd, a: *Arg) {
+    for n in a.conflictNames { exists(cmd, n) }
+    for n in a.requireNames { exists(cmd, n) }
+}
+
+fn exists(cmd: *Cmd, name: *String) {
+    for a in cmd.known() {
+        if (*a).named(name.asStr()) { return }
+    }
+    misuse(format("`{}` has no option or argument `{}` (named in a rule)", &cmd.path(), name))
+}

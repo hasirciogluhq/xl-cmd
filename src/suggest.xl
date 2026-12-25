@@ -1,0 +1,44 @@
+// "did you mean": the names closest to a mistyped one.
+from "std" import String, Vec
+
+/// The number of single edits (insert, delete, replace, swap of two neighbours) that turn `a` into `b`: the optimal
+/// string alignment distance, https://en.wikipedia.org/wiki/Damerau-Levenshtein_distance
+export fn distance(a: str, b: str) -> usize {
+    local width = b.len + 1
+    local d = Vec<usize>()
+    for i in 0..(a.len + 1) * width {
+        // Row 0 and column 0 are the lengths; the rest is computed below.
+        d.push(i < width ? i : (i % width == 0 ? i / width : 0))
+    }
+    for i in 1..a.len + 1 {
+        for j in 1..b.len + 1 {
+            local best = *d.get((i - 1) * width + j - 1) + (a[i - 1] == b[j - 1] ? 0 as usize : 1 as usize)
+            local up = *d.get((i - 1) * width + j) + 1
+            local left = *d.get(i * width + j - 1) + 1
+            if up < best { best = up }
+            if left < best { best = left }
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                local swap = *d.get((i - 2) * width + j - 2) + 1
+                if swap < best { best = swap }
+            }
+            d.set(i * width + j, best)
+        }
+    }
+    return *d.last()
+}
+
+/// At most three of `names` that `word` was probably meant to be, the nearest first: names within a third of its length
+/// (at least one edit), and names it is the beginning of.
+export fn closest(word: *String, names: *Vec<String>) -> Vec<String> {
+    local out = Vec<String>()
+    local limit = word.length() / 3
+    if limit < 1 { limit = 1 }
+    for score in 0..limit + 1 {
+        for n in *names {
+            local s = distance(word.asStr(), n.asStr())
+            if s > limit && word.length() > 1 && n.startsWith(word.asStr()) { s = limit }
+            if s == score && out.length() < 3 { out.push(n.clone()) }
+        }
+    }
+    return out
+}
