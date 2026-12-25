@@ -79,7 +79,9 @@ fn zsh() -> String {
         "        value=${value//:/\\\\:}",
         "        if [[ $value == *= ]]; then tight+=(\"$value${help:+:$help}\"); else described+=(\"$value${help:+:$help}\"); fi",
         "    done",
-        "    [[ $flags == *' '* ]] && exts=(${=flags#* })",
+        // One pattern per extension: zsh reads the end of `*.(env)` as glob qualifiers, not as a group
+        // (https://zsh.sourceforge.io/Doc/Release/Expansion.html#Glob-Qualifiers).
+        "    [[ $flags == *' '* ]] && for ext in ${=flags#* }; do exts+=(\"*.$ext\"); done",
         "    flags=${flags%% *}",
         "    (( $#tight )) && _describe -t values '@NAME@' tight -S ''",
         "    (( $#described )) && _describe -t values '@NAME@' described",
@@ -88,7 +90,7 @@ fn zsh() -> String {
         "        if (( flags & 4 )); then",
         "            _files -/",
         "        elif (( $#exts )); then",
-        "            _files -g \"*.(${(j:|:)exts})\"",
+        "            _files -g \"${(j: :)exts}\"",
         "        else",
         "            _files",
         "        fi",
