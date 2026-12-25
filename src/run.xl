@@ -51,7 +51,7 @@ fn prepare(root: *Cmd) {
             c.long("Print the script that makes the shell complete this program's commands, options and values.")
             c.arg("<shell>", "The shell").choices("bash|zsh|fish|powershell")
             local name = root.name.asStr()
-            c.epilog(format("Load it now or from the shell's start-up file:\n  bash        source <({} completion bash)\n  zsh         source <({} completion zsh)\n  fish        {} completion fish | source\n  powershell  {} completion powershell | Out-String | Invoke-Expression", name, name, name, name).asStr())
+            c.epilog(format("Load it now or from the shell's start-up file:\n  bash        eval \"$({} completion bash)\"\n  zsh         source <({} completion zsh)\n  fish        {} completion fish | source\n  powershell  {} completion powershell | Out-String | Invoke-Expression", name, name, name, name).asStr())
             c.readOnly().run(runCompletion)
         }
     }

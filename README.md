@@ -147,7 +147,7 @@ Every program has a `completion` command (`--completion <shell>` when it has no 
 PowerShell. Commands, options, choices, files and the candidates of `complete` functions are completed.
 
 ```sh
-source <(greet completion bash)
+eval "$(greet completion bash)"
 ```
 
 ## For AI agents and scripts
