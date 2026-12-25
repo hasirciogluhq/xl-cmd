@@ -1,13 +1,12 @@
 name: ci
 
-# Builds and runs test/run.sh on every host xlang ships for. The compiler and the stdlib come from their GitHub releases (the
-# newest stable, else the newest pre-release) through the xlang toolchain action, cached by the pair of tags.
+# test/run.sh on Linux and Windows, with the newest xl, xlc and stdlib releases and the packages of xlang.toml
+# (https://hasirciogluhq.github.io/xlang-docs/compiler/ci/).
 
 on:
   push:
     branches: [main]
   pull_request:
-  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -19,25 +18,9 @@ concurrency:
 
 jobs:
   test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # macos-off: the macOS runners are too short for now; put this line back in place of the next one to turn them on again.
-        # os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
-        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025]
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v7
-      - id: toolchain
-        uses: hasirciogluhq/xlang/.github/actions/toolchain@development
+    uses: hasirciogluhq/xlang/.github/workflows/xl-ci.yml@ci-v0
+    with:
       # The completion scripts are tried in every shell that is there; the runners bring Bash and PowerShell.
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y zsh fish
-      - name: test/run.sh
-        env:
-          STD: ${{ steps.toolchain.outputs.std }}
-        run: test/run.sh "$(command -v xlc)" "$STD"
+      run: |
+        if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update && sudo apt-get install -y zsh fish; fi
+        test/run.sh

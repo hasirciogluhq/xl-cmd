@@ -22,6 +22,6 @@ A library for command-line programs in xlang: commands, options, arguments, help
 ## Development
 
 ```sh
-test/run.sh <xlc> <stdlib dir>   # what CI runs: tests, examples, and the completion scripts in the installed shells
+test/run.sh   # what CI runs: tests, examples, and the completion scripts in the installed shells
 xl run examples/greet.xl hello Ada
 ```
