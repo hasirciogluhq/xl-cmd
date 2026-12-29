@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3](https://github.com/hasirciogluhq/xl-cmd/compare/v0.1.2...v0.1.3) (2026-12-29)
+
+
+### Bug Fixes
+
+* read the environment with get of std v2 ([#9](https://github.com/hasirciogluhq/xl-cmd/issues/9)) ([00a7569](https://github.com/hasirciogluhq/xl-cmd/commit/00a756931f9f40c94355dc8aeaebda6dfddec94c))
+
 ## [0.1.2](https://github.com/hasirciogluhq/xl-cmd/compare/v0.1.1...v0.1.2) (2026-12-25)
 
 
